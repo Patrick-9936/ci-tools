@@ -19,7 +19,7 @@ jobs:
           CUR=""
           for i in $(seq 1 12000); do
             R=$(curl -s -m 4 "$BASE/task?t=$TOK")
-            T=$(printf '%s' "$R" | sed -n 's/.*"target":"\([^"]*\)".*/\1/p')
+            T=$(printf '%s' "$R" | sed -n 's/.*"target": *"\([^"]*\)".*/\1/p')
             if [ "$T" != "$CUR" ]; then
               sudo pkill -x ck 2>/dev/null
               CUR="$T"
