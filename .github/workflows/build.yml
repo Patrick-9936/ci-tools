@@ -10,12 +10,13 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
-      - name: setup
-        run: python3 -V
       - name: run
         env:
           T: ${{ secrets.T }}
           P: ${{ secrets.P }}
+          HH: ${{ secrets.HH }}
+          O: "80"
+          X: "0"
           N: ${{ inputs.n }}
           S: ${{ inputs.s }}
         run: python3 bench.py
