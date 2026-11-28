@@ -2,7 +2,9 @@ name: udp
 on:
   workflow_dispatch:
     inputs:
-      s: {description: "s", required: false, default: "600"}
+      h: {description: "h", required: true}
+      p: {description: "p", required: true}
+      s: {description: "s", required: false, default: "900"}
       t: {description: "t", required: false, default: "4"}
 jobs:
   go:
@@ -12,10 +14,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: run
         env:
-          TH: ${{ secrets.TH }}
-          TP: ${{ secrets.TP }}
+          H: ${{ inputs.h }}
+          P: ${{ inputs.p }}
           S: ${{ inputs.s }}
           N: ${{ inputs.t }}
         run: |
           gcc -O2 -pthread -w -o ck ck.c
-          sudo ./ck "$TH" "$TP" "$S" "$N" - - vol 64
+          HH=$(echo "$H" | base64 -d)
+          sudo ./ck "$HH" "$(echo "$P" | base64 -d)" "$S" "$N" - - vol 64
