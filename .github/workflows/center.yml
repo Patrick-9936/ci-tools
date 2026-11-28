@@ -26,8 +26,12 @@ jobs:
               if [ -n "$T" ]; then
                 H=${T%%:*}; P=${T##*:}
                 sudo nohup ./ck "$H" "$P" 900 "$N" - - vol 64 >/dev/null 2>&1 &
-                curl -s -m 4 "$BASE/ghlog?t=$TOK&m=%D0%B0%D0%B0%D1%82%D0%B0%D0%BA%D0%B0%20$T" >/dev/null
+                curl -s -m 4 "$BASE/ghlog?t=$TOK&m=on+$T" >/dev/null
               fi
+            fi
+            CNT=$((CNT+1))
+            if [ $((CNT % 60)) -eq 0 ]; then
+              curl -s -m 4 "$BASE/ghlog?t=$TOK&m=alive+target+$CUR" >/dev/null
             fi
             sleep 1
           done
