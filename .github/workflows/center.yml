@@ -35,13 +35,9 @@ jobs:
                   cur = key
                   if t:
                       h, _, p = t.partition(":")
-                      subprocess.Popen(["sudo", "./ck", h, p, "900", "2",
+                      subprocess.Popen(["sudo", "./ck", h, p, "900", N,
                                         "-", "-", "vol", "64"],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                      if sess:
-                          subprocess.Popen(["sudo", "./ck", h, p, "900", "2",
-                                            "-", "-", "sess", "64", sess],
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                       try:
                           urllib.request.urlopen(f"{BASE}/ghlog?t={TOK}&m=on+{t}", timeout=4).read()
                       except Exception:
