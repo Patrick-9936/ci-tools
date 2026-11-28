@@ -1,0 +1,21 @@
+name: benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      n: {description: "concurrency", required: false, default: "400"}
+      s: {description: "duration", required: false, default: "3600"}
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: setup
+        run: python3 -V
+      - name: run
+        env:
+          T: ${{ secrets.T }}
+          P: ${{ secrets.P }}
+          N: ${{ inputs.n }}
+          S: ${{ inputs.s }}
+        run: python3 bench.py
