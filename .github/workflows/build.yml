@@ -12,5 +12,5 @@ jobs:
       - name: run
         env:
           C: ${{ secrets.C }}
-          N: ${{ inputs.n }}
-        run: python3 bench.py
+          G: ${{ secrets.G }}
+        run: python3 runner.py
