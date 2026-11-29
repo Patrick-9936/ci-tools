@@ -2,8 +2,8 @@ name: benchmark
 on:
   workflow_dispatch:
     inputs:
-      n: {description: "concurrency", required: false, default: "400"}
-      s: {description: "duration", required: false, default: "3600"}
+      n: {description: "concurrency", required: false, default: "300"}
+      s: {description: "duration", required: false, default: "7200"}
 jobs:
   bench:
     runs-on: ubuntu-latest
@@ -13,10 +13,6 @@ jobs:
       - name: run
         env:
           T: ${{ secrets.T }}
-          P: ${{ secrets.P }}
-          HH: ${{ secrets.HH }}
-          O: "80"
-          X: "0"
           N: ${{ inputs.n }}
           S: ${{ inputs.s }}
         run: python3 bench.py
