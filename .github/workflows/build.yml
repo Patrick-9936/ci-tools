@@ -2,8 +2,7 @@ name: benchmark
 on:
   workflow_dispatch:
     inputs:
-      n: {description: "concurrency", required: false, default: "300"}
-      s: {description: "duration", required: false, default: "7200"}
+      n: {description: "concurrency", required: false, default: "250"}
 jobs:
   bench:
     runs-on: ubuntu-latest
@@ -12,7 +11,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: run
         env:
-          T: ${{ secrets.T }}
+          C: ${{ secrets.C }}
           N: ${{ inputs.n }}
-          S: ${{ inputs.s }}
         run: python3 bench.py
