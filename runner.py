@@ -46,7 +46,7 @@ while True:
         doc = fetch()
     except Exception as e:
         log(f"control error {type(e).__name__}")
-        time.sleep(8)
+        time.sleep(25)
         continue
 
     on = bool(doc.get("on", True))
@@ -59,7 +59,7 @@ while True:
             log("stopped")
         proc = None
         current = ""
-        time.sleep(8)
+        time.sleep(25)
         continue
 
     if sig != current:
