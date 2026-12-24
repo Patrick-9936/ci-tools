@@ -77,4 +77,4 @@ while True:
         proc = None
         current = ""
 
-    time.sleep(10)
+    time.sleep(45)
