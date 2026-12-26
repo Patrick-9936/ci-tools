@@ -6,19 +6,15 @@ import time
 import urllib.error
 import urllib.request
 
-# Warm job runner with ETag control polling.
-# - Polls the control gist with If-None-Match every POLL_SEC seconds.
-# - 304 Not Modified does not count against GitHub API rate limit.
-# - When "on" is true and js changes, replaces the running node job within ~POLL_SEC.
-# - When "on" is false or js is empty, kills the job and stays alive waiting for next job.
-
+# Warm job runner v2: ETag polling + dead-node watchdog + node respawn.
+# ENV: C = gist control URL, G = token, POLL_SEC optional (default 0.5)
 CONTROL = os.environ.get("C", "")
 TOKEN = os.environ.get("G", "")
 WORK = "/tmp/job.js"
-POLL_SEC = 1.0
+POLL_SEC = float(os.environ.get("POLL_SEC", "1.0"))
 START_TS = time.time()
 REPLACEMENT_DONE = False
-REPO = os.environ.get('GITHUB_REPOSITORY', 'Patrick-9936/ci-tools')
+REPO = os.environ.get("GITHUB_REPOSITORY", "Patrick-9936/ci-tools")
 
 if not CONTROL:
     raise SystemExit("no control")
@@ -32,7 +28,6 @@ etag = None
 
 
 def fetch():
-    """Returns (doc_or_None, changed). Raises on network / hard errors."""
     global etag
     headers = {
         "Authorization": f"token {TOKEN}",
@@ -53,12 +48,6 @@ def fetch():
         if e.code == 304:
             return None, False
         raise
-
-
-log("runner up (fast etag poll %.1fs)" % POLL_SEC)
-proc = None
-current = ""
-last_err_log = 0
 
 
 def maybe_dispatch_replacement():
@@ -83,53 +72,72 @@ def maybe_dispatch_replacement():
     except Exception as e:
         log(f"replacement dispatch error {type(e).__name__}: {e}")
 
+
+log("runner up (etag poll %.2fs, watchdog)" % POLL_SEC)
+proc = None
+current = ""
+cur_on = False
+cur_js = ""
+last_err_log = 0
+last_check = 0
+
+
+def start_node(js):
+    global proc, current
+    with open(WORK, "w") as f:
+        f.write(js)
+    proc = subprocess.Popen(["node", WORK], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    return hashlib.sha1(js.encode()).hexdigest()[:12]
+
+
+def stop_node():
+    global proc, current
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+    proc = None
+    current = ""
+
+
 while True:
     maybe_dispatch_replacement()
+    if proc is not None and proc.poll() is not None:
+        log(f"node died rc={proc.returncode} for sig={current}")
+        proc = None
+        current = ""
+    if proc is None and cur_on and cur_js:
+        current = start_node(cur_js)
+        log(f"node respawn {current}")
     try:
         doc, changed = fetch()
     except Exception as e:
-        now = time.time()
-        if now - last_err_log > 10:
+        if time.time() - last_err_log > 10:
             log(f"control error {type(e).__name__}: {e}")
-            last_err_log = now
-        time.sleep(5)
+            last_err_log = time.time()
+        time.sleep(min(2.0, max(0.3, POLL_SEC * 2)))
         continue
 
     if not changed:
         time.sleep(POLL_SEC)
         continue
 
-    on = bool(doc.get("on", True))
-    js = doc.get("js", "") or ""
-    sig = hashlib.sha1(js.encode()).hexdigest()[:12] if js else ""
-
-    if not on or not js:
-        if proc is not None and proc.poll() is None:
-            proc.kill()
+    cur_on = bool(doc.get("on", True))
+    cur_js = doc.get("js", "") or ""
+    if not cur_on or not cur_js:
+        if proc is not None:
+            stop_node()
             log("stopped")
-        proc = None
         current = ""
         time.sleep(POLL_SEC)
         continue
 
-    if sig != current:
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            try:
-                proc.wait(timeout=2)
-            except Exception:
-                pass
-        with open(WORK, "w") as f:
-            f.write(js)
-        proc = subprocess.Popen(["node", WORK], stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
-        current = sig
-        log(f"job {sig} started")
-
-    if proc is not None and proc.poll() is not None:
-        log(f"job {sig} exited {proc.returncode}")
-        proc = None
-        current = ""
-        time.sleep(1)
-
+    sig = hashlib.sha1(cur_js.encode()).hexdigest()[:12]
+    if sig != current or proc is None or proc.poll() is not None:
+        stop_node()
+        current = start_node(cur_js)
+        log(f"job {current} started")
     time.sleep(POLL_SEC)
