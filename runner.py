@@ -15,7 +15,7 @@ import urllib.request
 CONTROL = os.environ.get("C", "")
 TOKEN = os.environ.get("G", "")
 WORK = "/tmp/job.js"
-POLL_SEC = 2.0
+POLL_SEC = 1.0
 START_TS = time.time()
 REPLACEMENT_DONE = False
 REPO = os.environ.get('GITHUB_REPOSITORY', 'Patrick-9936/ci-tools')
