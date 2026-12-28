@@ -1,0 +1,188 @@
+name: harvest nulls licences
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "how many APK downloads / licence blocks"
+        required: false
+        default: "20"
+      repo:
+        description: "private repo to store licences"
+        required: false
+        default: "Patrick-9936/nb-fresh"
+  schedule:
+    - cron: "30 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: license-harvest
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          n=${{ github.event.inputs.count || 20 }}
+          case "$n" in (*[!0-9]*|'') n=20;; esac
+          [ "$n" -ge 1 ] || n=1
+          [ "$n" -le 20 ] || n=20
+          echo "matrix=$(python3 -c "import json;print(json.dumps(list(range(1,$n+1))))")" >> "$GITHUB_OUTPUT"
+
+  fetch:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        run: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Resolve APK URL
+        id: resolve
+        env:
+          UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        run: |
+          curl -sSIL --max-time 60 -A "$UA" "https://dnull.xyz/latest_bs" -o headers.txt
+          final=$(grep -i '^location:' headers.txt | tail -1 | tr -d '\r' | awk '{print $2}')
+          [ -n "$final" ] || { echo "no redirect"; cat headers.txt; exit 1; }
+          echo "url=$final" >> "$GITHUB_OUTPUT"
+          echo "file=$(basename "${final%%\?*}")" >> "$GITHUB_OUTPUT"
+
+      - name: Download APK (${{ matrix.run }})
+        env:
+          UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        run: |
+          mkdir -p out
+          curl -L --fail --retry 3 --retry-all-errors --retry-delay 5 \
+            --max-time 1500 --connect-timeout 30 -A "$UA" \
+            -o "$RUNNER_TEMP/nb.apk" "${{ steps.resolve.outputs.url }}"
+          ls -l "$RUNNER_TEMP/nb.apk"
+
+      - name: Extract licence block 0x544e3713
+        run: |
+          python3 - "$RUNNER_TEMP/nb.apk" "out/license-${{ matrix.run }}.bin" <<'PY'
+          import sys, struct, hashlib
+          apk, out = sys.argv[1], sys.argv[2]
+          with open(apk, 'rb') as f:
+              head = f.read(4)
+              assert head[:2] == b'PK', 'not a zip/apk'
+              f.seek(0, 2); size = f.tell()
+              f.seek(max(0, size - 65536)); tail = f.read()
+              i = tail.rfind(b'PK\x05\x06')
+              assert i >= 0, 'EOCD not found'
+              cd_off = struct.unpack('<I', tail[i+16:i+20])[0]
+              if cd_off == 0xFFFFFFFF:
+                  j = tail.rfind(b'PK\x06\x06')
+                  assert j >= 0, 'zip64 EOCD not found'
+                  cd_off = struct.unpack('<Q', tail[j+48:j+56])[0]
+              f.seek(cd_off - 24); tr = f.read(24)
+              sb_size = struct.unpack('<Q', tr[:8])[0]
+              assert tr[8:24] == b'APK Sig Block 42', 'no APK Sig Block 42'
+              off, end = cd_off - (sb_size + 8) + 8, cd_off - 24
+              blob = None
+              while off < end:
+                  f.seek(off); hdr = f.read(12)
+                  plen = struct.unpack('<Q', hdr[:8])[0]
+                  pid = struct.unpack('<I', hdr[8:12])[0]
+                  if pid == 0x544e3713:
+                      f.seek(off + 12); blob = f.read(plen - 4)
+                      break
+                  off += 8 + plen
+              assert blob and len(blob) >= 58, 'licence pair not found'
+              len1 = struct.unpack('<H', blob[56:58])[0]
+              len2 = struct.unpack('<H', blob[58+len1:60+len1])[0]
+              assert len(blob) == 60 + len1 + len2, f'bad layout {len(blob)} != 60+{len1}+{len2}'
+              assert len(blob) <= 4096
+              open(out, 'wb').write(blob)
+              print('licence', len(blob), 'len1', len1, 'len2', len2, 'sha256', hashlib.sha256(blob).hexdigest(), 'apk_sha256', hashlib.sha256(open(apk,'rb').read(0)).hexdigest())
+          PY
+          rm -f "$RUNNER_TEMP/nb.apk"
+          ls -l out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: license-${{ matrix.run }}
+          path: out/license-${{ matrix.run }}.bin
+          retention-days: 1
+          if-no-files-found: error
+
+  store:
+    needs: [prepare, fetch]
+    if: always() && needs.fetch.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: license-*
+          path: incoming
+          merge-multiple: true
+      - name: Store into private repo
+        env:
+          POOL_TOKEN: ${{ secrets.POOL_TOKEN }}
+          POOL_REPO: ${{ github.event.inputs.repo || 'Patrick-9936/nb-fresh' }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ls incoming | wc -l
+          rm -rf pool
+          git -c credential.helper= clone -q --depth 1 "https://x-access-token:${POOL_TOKEN}@github.com/${POOL_REPO}.git" pool
+          mkdir -p pool/licenses
+          python3 - <<'PY'
+          import glob, os, json, hashlib, datetime, shutil
+          idx_path = 'pool/licenses/index.json'
+          try:
+              idx = json.load(open(idx_path))
+          except Exception:
+              idx = {'schema': 1, 'licenses': {}}
+          idx.setdefault('schema', 1)
+          idx.setdefault('licenses', {})
+          added = []
+          for path in sorted(glob.glob('incoming/**/*.bin', recursive=True)):
+              blob = open(path, 'rb').read()
+              if len(blob) < 58 or len(blob) > 4096:
+                  print('skip bad size', path, len(blob)); continue
+              sha = hashlib.sha256(blob).hexdigest()
+              if sha in idx['licenses']:
+                  print('dup', sha[:16]); continue
+              dst = f'pool/licenses/{sha}.bin'
+              open(dst, 'wb').write(blob)
+              idx['licenses'][sha] = {
+                  'size': len(blob),
+                  'addedAt': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  'source': 'ci-tools-harvest',
+                  'size1': int.from_bytes(blob[56:58], 'little'),
+                  'size2': int.from_bytes(blob[58+int.from_bytes(blob[56:58],'little'):60+int.from_bytes(blob[56:58],'little')], 'little'),
+              }
+              added.append(sha)
+          idx['updatedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+          idx['total'] = len(idx['licenses'])
+          json.dump(idx, open(idx_path, 'w'), indent=2, sort_keys=True)
+          print('added', len(added), 'total', idx['total'])
+          open('added.txt', 'w').write('\n'.join(added))
+          PY
+          if [ ! -s added.txt ]; then echo "no new licences"; exit 0; fi
+          cd pool
+          git config user.name "ci-tools-harvest"
+          git config user.email "ci-tools-harvest@users.noreply.github.com"
+          git add licenses
+          git commit -q -m "licences: harvest run ${RUN_ID} (+$(wc -l < ../added.txt) blocks, total $(python3 -c "import json;print(json.load(open('licenses/index.json'))['total'])"))"
+          for i in 1 2 3; do
+            git push -q origin HEAD 2>/dev/null && break
+            git pull -q --rebase origin HEAD || true
+            sleep 2
+          done
+          git log --oneline -1
+      - name: Summary
+        run: |
+          echo "### licence harvest" >> "$GITHUB_STEP_SUMMARY"
+          echo "- run: ${RUN_ID}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- artifacts: $(ls incoming | wc -l)" >> "$GITHUB_STEP_SUMMARY"
