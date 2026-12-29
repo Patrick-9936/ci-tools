@@ -75,7 +75,7 @@ jobs:
               code=$(curl -L --fail --max-time 1200 --connect-timeout 20 -A "$UA" \
                 -w '%{http_code}' -o "$out" "$URL" 2>/dev/null || true)
             else
-              code=$(curl -L --fail --max-time 1200 --connect-timeout 20 -A "$UA" \
+              code=$(curl -L --fail --max-time 900 --connect-timeout 15 --speed-limit 500000 --speed-time 30 -A "$UA" \
                 -x "$via" -w '%{http_code}' -o "$out" "$URL" 2>/dev/null || true)
             fi
             bytes=$(stat -c %s "$out" 2>/dev/null || echo 0)
@@ -108,11 +108,11 @@ jobs:
               [ -n "$proxy" ] || continue
               tried=$((tried+1))
               # quick HEAD check through proxy first
-              code=$(curl -sS -I -m 15 --connect-timeout 10 -A "$UA" -x "$proxy" -o /dev/null -w '%{http_code}' "$URL" 2>/dev/null || true)
+              code=$(curl -sS -I -m 10 --connect-timeout 8 -A "$UA" -x "$proxy" -o /dev/null -w '%{http_code}' "$URL" 2>/dev/null || true)
               echo "candidate $tried $proxy HEAD=$code"
               [ "$code" = "200" ] || continue
               if try_url "$proxy"; then ok=1; break; fi
-              [ "$tried" -ge 15 ] && break
+              [ "$tried" -ge 10 ] && break
             done < candidates.txt
           fi
           [ "$ok" = "1" ] || { echo "download failed after direct+proxy retries"; exit 1; }
