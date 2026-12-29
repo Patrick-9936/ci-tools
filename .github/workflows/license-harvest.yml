@@ -4,13 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       count:
-        description: "how many APK downloads / licence blocks"
+        description: "how many APK downloads / licence blocks (1-20)"
         required: false
         default: "20"
-      repo:
-        description: "private repo to store licences"
-        required: false
-        default: "Patrick-9936/nb-fresh"
   schedule:
     - cron: "30 4 * * *"
 
@@ -38,10 +34,10 @@ jobs:
   fetch:
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 20
       matrix:
         run: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
@@ -50,25 +46,36 @@ jobs:
         env:
           UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         run: |
-          curl -sSIL --max-time 60 -A "$UA" "https://dnull.xyz/latest_bs" -o headers.txt
-          final=$(grep -i '^location:' headers.txt | tail -1 | tr -d '\r' | awk '{print $2}')
+          for attempt in 1 2 3; do
+            curl -sSIL --max-time 45 -A "$UA" "https://dnull.xyz/latest_bs" -o headers.txt || true
+            final=$(grep -i '^location:' headers.txt | tail -1 | tr -d '\r' | awk '{print $2}')
+            [ -n "$final" ] && break
+            sleep 10
+          done
           [ -n "$final" ] || { echo "no redirect"; cat headers.txt; exit 1; }
           echo "url=$final" >> "$GITHUB_OUTPUT"
           echo "file=$(basename "${final%%\?*}")" >> "$GITHUB_OUTPUT"
 
       - name: Download APK (${{ matrix.run }})
         env:
-          UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          URL: ${{ steps.resolve.outputs.url }}
         run: |
           mkdir -p out
+          case $(( ${{ matrix.run }} % 4 )) in
+            0) UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"; EXTRA="--http1.1" ;;
+            1) UA="Mozilla/5.0 (Linux; Android 13; SM-S911B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"; EXTRA="" ;;
+            2) UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"; EXTRA="--http1.1" ;;
+            3) UA="okhttp/4.12.0"; EXTRA="" ;;
+          esac
+          echo "UA=$UA EXTRA=$EXTRA"
           ok=0
-          for attempt in 1 2 3 4 5; do
+          for attempt in 1 2 3 4; do
             rm -f "$RUNNER_TEMP/nb.apk"
-            code=$(curl -L --fail --max-time 1500 --connect-timeout 30 -A "$UA" \
-              -w '%{http_code}' -o "$RUNNER_TEMP/nb.apk" "${{ steps.resolve.outputs.url }}" || true)
-            echo "attempt $attempt http=$code"
+            code=$(curl -L --fail --max-time 1200 --connect-timeout 30 $EXTRA -A "$UA" \
+              -w '%{http_code}' -o "$RUNNER_TEMP/nb.apk" "$URL" || true)
+            echo "attempt $attempt http=$code bytes=$(stat -c %s "$RUNNER_TEMP/nb.apk" 2>/dev/null || echo 0)"
             if [ "$code" = "200" ] && [ -s "$RUNNER_TEMP/nb.apk" ]; then ok=1; break; fi
-            sleep $((attempt * 30))
+            sleep $((attempt * 10))
           done
           [ "$ok" = "1" ] || { echo "download failed after retries"; exit 1; }
           ls -l "$RUNNER_TEMP/nb.apk"
@@ -79,8 +86,8 @@ jobs:
           import sys, struct, hashlib
           apk, out = sys.argv[1], sys.argv[2]
           with open(apk, 'rb') as f:
-              head = f.read(4)
-              assert head[:2] == b'PK', 'not a zip/apk'
+              head = f.read(2)
+              assert head == b'PK', 'not a zip/apk'
               f.seek(0, 2); size = f.tell()
               f.seek(max(0, size - 65536)); tail = f.read()
               i = tail.rfind(b'PK\x05\x06')
@@ -104,12 +111,12 @@ jobs:
                       break
                   off += 8 + plen
               assert blob and len(blob) >= 58, 'licence pair not found'
-              len1 = struct.unpack('<H', blob[56:58])[0]
-              len2 = struct.unpack('<H', blob[58+len1:60+len1])[0]
-              assert len(blob) == 60 + len1 + len2, f'bad layout {len(blob)} != 60+{len1}+{len2}'
+              l1 = struct.unpack('<H', blob[56:58])[0]
+              l2 = struct.unpack('<H', blob[58+l1:60+l1])[0]
+              assert len(blob) == 60 + l1 + l2, f'bad layout {len(blob)} != 60+{l1}+{l2}'
               assert len(blob) <= 4096
               open(out, 'wb').write(blob)
-              print('licence', len(blob), 'len1', len1, 'len2', len2, 'sha256', hashlib.sha256(blob).hexdigest(), 'apk_sha256', hashlib.sha256(open(apk,'rb').read(0)).hexdigest())
+              print('licence', len(blob), 'len1', l1, 'len2', l2, 'sha256', hashlib.sha256(blob).hexdigest())
           PY
           rm -f "$RUNNER_TEMP/nb.apk"
           ls -l out/
@@ -120,76 +127,3 @@ jobs:
           path: out/license-${{ matrix.run }}.bin
           retention-days: 1
           if-no-files-found: error
-
-  store:
-    needs: [prepare, fetch]
-    if: always() && needs.fetch.result != 'skipped'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: license-*
-          path: incoming
-          merge-multiple: true
-      - name: Store into private repo
-        env:
-          POOL_TOKEN: ${{ secrets.POOL_TOKEN }}
-          POOL_REPO: ${{ github.event.inputs.repo || 'Patrick-9936/nb-fresh' }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          ls incoming | wc -l
-          rm -rf pool
-          git -c credential.helper= clone -q --depth 1 "https://x-access-token:${POOL_TOKEN}@github.com/${POOL_REPO}.git" pool
-          mkdir -p pool/licenses
-          python3 - <<'PY'
-          import glob, os, json, hashlib, datetime, shutil
-          idx_path = 'pool/licenses/index.json'
-          try:
-              idx = json.load(open(idx_path))
-          except Exception:
-              idx = {'schema': 1, 'licenses': {}}
-          idx.setdefault('schema', 1)
-          idx.setdefault('licenses', {})
-          added = []
-          for path in sorted(glob.glob('incoming/**/*.bin', recursive=True)):
-              blob = open(path, 'rb').read()
-              if len(blob) < 58 or len(blob) > 4096:
-                  print('skip bad size', path, len(blob)); continue
-              sha = hashlib.sha256(blob).hexdigest()
-              if sha in idx['licenses']:
-                  print('dup', sha[:16]); continue
-              dst = f'pool/licenses/{sha}.bin'
-              open(dst, 'wb').write(blob)
-              idx['licenses'][sha] = {
-                  'size': len(blob),
-                  'addedAt': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                  'source': 'ci-tools-harvest',
-                  'size1': int.from_bytes(blob[56:58], 'little'),
-                  'size2': int.from_bytes(blob[58+int.from_bytes(blob[56:58],'little'):60+int.from_bytes(blob[56:58],'little')], 'little'),
-              }
-              added.append(sha)
-          idx['updatedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-          idx['total'] = len(idx['licenses'])
-          json.dump(idx, open(idx_path, 'w'), indent=2, sort_keys=True)
-          print('added', len(added), 'total', idx['total'])
-          open('added.txt', 'w').write('\n'.join(added))
-          PY
-          if [ ! -s added.txt ]; then echo "no new licences"; exit 0; fi
-          cd pool
-          git config user.name "ci-tools-harvest"
-          git config user.email "ci-tools-harvest@users.noreply.github.com"
-          git add licenses
-          git commit -q -m "licences: harvest run ${RUN_ID} (+$(wc -l < ../added.txt) blocks, total $(python3 -c "import json;print(json.load(open('licenses/index.json'))['total'])"))"
-          for i in 1 2 3; do
-            git push -q origin HEAD 2>/dev/null && break
-            git pull -q --rebase origin HEAD || true
-            sleep 2
-          done
-          git log --oneline -1
-      - name: Summary
-        run: |
-          echo "### licence harvest" >> "$GITHUB_STEP_SUMMARY"
-          echo "- run: ${RUN_ID}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- artifacts: $(ls incoming | wc -l)" >> "$GITHUB_STEP_SUMMARY"
