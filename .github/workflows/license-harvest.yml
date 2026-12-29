@@ -7,6 +7,10 @@ on:
         description: "how many APK downloads / licence blocks (1-20)"
         required: false
         default: "20"
+      use_proxies:
+        description: "fallback to fresh public proxies on 403 (1/0)"
+        required: false
+        default: "1"
   schedule:
     - cron: "30 4 * * *"
 
@@ -34,7 +38,7 @@ jobs:
   fetch:
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 20
@@ -59,25 +63,59 @@ jobs:
       - name: Download APK (${{ matrix.run }})
         env:
           URL: ${{ steps.resolve.outputs.url }}
+          RUN_NO: ${{ matrix.run }}
+          USE_PROXIES: ${{ github.event.inputs.use_proxies || '1' }}
         run: |
           mkdir -p out
-          case $(( ${{ matrix.run }} % 4 )) in
-            0) UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"; EXTRA="--http1.1" ;;
-            1) UA="Mozilla/5.0 (Linux; Android 13; SM-S911B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"; EXTRA="" ;;
-            2) UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"; EXTRA="--http1.1" ;;
-            3) UA="okhttp/4.12.0"; EXTRA="" ;;
-          esac
-          echo "UA=$UA EXTRA=$EXTRA"
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          try_url() {
+            local via="$1" out="$RUNNER_TEMP/nb.apk" code bytes
+            rm -f "$out"
+            if [ "$via" = "direct" ]; then
+              code=$(curl -L --fail --max-time 1200 --connect-timeout 20 -A "$UA" \
+                -w '%{http_code}' -o "$out" "$URL" 2>/dev/null || true)
+            else
+              code=$(curl -L --fail --max-time 1200 --connect-timeout 20 -A "$UA" \
+                -x "$via" -w '%{http_code}' -o "$out" "$URL" 2>/dev/null || true)
+            fi
+            bytes=$(stat -c %s "$out" 2>/dev/null || echo 0)
+            echo "via=${via} http=$code bytes=$bytes"
+            [ "$code" = "200" ] && [ "$bytes" -gt 1000000000 ]
+          }
           ok=0
-          for attempt in 1 2 3 4; do
-            rm -f "$RUNNER_TEMP/nb.apk"
-            code=$(curl -L --fail --max-time 1200 --connect-timeout 30 $EXTRA -A "$UA" \
-              -w '%{http_code}' -o "$RUNNER_TEMP/nb.apk" "$URL" || true)
-            echo "attempt $attempt http=$code bytes=$(stat -c %s "$RUNNER_TEMP/nb.apk" 2>/dev/null || echo 0)"
-            if [ "$code" = "200" ] && [ -s "$RUNNER_TEMP/nb.apk" ]; then ok=1; break; fi
-            sleep $((attempt * 10))
+          for attempt in 1 2; do
+            if try_url direct; then ok=1; break; fi
+            sleep 5
           done
-          [ "$ok" = "1" ] || { echo "download failed after retries"; exit 1; }
+          if [ "$ok" != "1" ] && [ "$USE_PROXIES" = "1" ]; then
+            echo "direct blocked — trying fresh public proxies"
+            curl -sSL --max-time 30 -o proxies.txt "https://raw.githubusercontent.com/Patrick-9936/nulls-proxy-farm/data/out/proxies.txt" || true
+            wc -l proxies.txt || true
+            python3 - "$RUN_NO" > candidates.txt <<'PY'
+          import sys, random
+          seed = int(sys.argv[1])
+          lines = [x.strip() for x in open('proxies.txt') if x.strip()]
+          random.Random(20261229 + seed).shuffle(lines)
+          http = [x for x in lines if x.startswith('http://') or x.startswith('https://')]
+          socks = [x for x in lines if x.startswith('socks')]
+          # mix: mostly http (works best for big transfers), some socks5
+          out = http[:30] + socks[:10]
+          print('\n'.join(out))
+          PY
+            head -5 candidates.txt
+            tried=0
+            while IFS= read -r proxy; do
+              [ -n "$proxy" ] || continue
+              tried=$((tried+1))
+              # quick HEAD check through proxy first
+              code=$(curl -sS -I -m 15 --connect-timeout 10 -A "$UA" -x "$proxy" -o /dev/null -w '%{http_code}' "$URL" 2>/dev/null || true)
+              echo "candidate $tried $proxy HEAD=$code"
+              [ "$code" = "200" ] || continue
+              if try_url "$proxy"; then ok=1; break; fi
+              [ "$tried" -ge 15 ] && break
+            done < candidates.txt
+          fi
+          [ "$ok" = "1" ] || { echo "download failed after direct+proxy retries"; exit 1; }
           ls -l "$RUNNER_TEMP/nb.apk"
 
       - name: Extract licence block 0x544e3713
@@ -86,8 +124,7 @@ jobs:
           import sys, struct, hashlib
           apk, out = sys.argv[1], sys.argv[2]
           with open(apk, 'rb') as f:
-              head = f.read(2)
-              assert head == b'PK', 'not a zip/apk'
+              assert f.read(2) == b'PK', 'not a zip/apk'
               f.seek(0, 2); size = f.tell()
               f.seek(max(0, size - 65536)); tail = f.read()
               i = tail.rfind(b'PK\x05\x06')
