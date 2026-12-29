@@ -25,9 +25,16 @@ jobs:
           UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
           URL: ${{ matrix.url }}
         run: |
-          curl -L --fail --retry 2 --max-time 1500 --connect-timeout 30 -A "$UA" \
-            -w 'http=%{http_code} bytes=%{size_download} url=%{url_effective}\n' \
-            -o "$RUNNER_TEMP/nb.apk" "$URL"
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            rm -f "$RUNNER_TEMP/nb.apk"
+            code=$(curl -L --max-time 1500 --connect-timeout 30 -A "$UA" -e "https://dnull.xyz/" \
+              -w '%{http_code}' -o "$RUNNER_TEMP/nb.apk" "$URL" || true)
+            echo "attempt $attempt http=$code bytes=$(stat -c %s "$RUNNER_TEMP/nb.apk" 2>/dev/null || echo 0)"
+            if [ "$code" = "200" ] && [ -s "$RUNNER_TEMP/nb.apk" ]; then ok=1; break; fi
+            sleep $((attempt * 20))
+          done
+          [ "$ok" = "1" ] || { echo "download failed after retries"; exit 1; }
           ls -l "$RUNNER_TEMP/nb.apk"
 
       - name: Extract and report licence metadata only
