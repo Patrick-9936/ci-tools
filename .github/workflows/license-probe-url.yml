@@ -1,0 +1,81 @@
+name: probe licence urls
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - name: tempweb-allowUnsignedMods
+            url: "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk?allowUnsignedMods=1"
+          - name: anticensorship-allowUnsignedMods
+            url: "https://anticensorship.nullsusercontent.com/nb_70.877_release_27b91f81.apk?allowUnsignedMods=1"
+    steps:
+      - name: Download APK
+        env:
+          UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          URL: ${{ matrix.url }}
+        run: |
+          curl -L --fail --retry 2 --max-time 1500 --connect-timeout 30 -A "$UA" \
+            -w 'http=%{http_code} bytes=%{size_download} url=%{url_effective}\n' \
+            -o "$RUNNER_TEMP/nb.apk" "$URL"
+          ls -l "$RUNNER_TEMP/nb.apk"
+
+      - name: Extract and report licence metadata only
+        run: |
+          python3 - "$RUNNER_TEMP/nb.apk" "${{ matrix.name }}" <<'PY'
+          import sys, struct, hashlib, json
+          apk, name = sys.argv[1], sys.argv[2]
+          with open(apk, 'rb') as f:
+              f.seek(0, 2); size = f.tell()
+              f.seek(max(0, size - 65536)); tail = f.read()
+              i = tail.rfind(b'PK\x05\x06')
+              cd_off = struct.unpack('<I', tail[i+16:i+20])[0]
+              if cd_off == 0xFFFFFFFF:
+                  j = tail.rfind(b'PK\x06\x06')
+                  cd_off = struct.unpack('<Q', tail[j+48:j+56])[0]
+              f.seek(cd_off - 24); tr = f.read(24)
+              sb_size = struct.unpack('<Q', tr[:8])[0]
+              assert tr[8:24] == b'APK Sig Block 42'
+              off, end = cd_off - (sb_size + 8) + 8, cd_off - 24
+              blob = None
+              while off < end:
+                  f.seek(off); hdr = f.read(12)
+                  plen = struct.unpack('<Q', hdr[:8])[0]
+                  pid = struct.unpack('<I', hdr[8:12])[0]
+                  if pid == 0x544e3713:
+                      f.seek(off + 12); blob = f.read(plen - 4)
+                      break
+                  off += 8 + plen
+              assert blob and len(blob) >= 58
+              l1 = struct.unpack('<H', blob[56:58])[0]
+              l2 = struct.unpack('<H', blob[58+l1:60+l1])[0]
+              assert len(blob) == 60 + l1 + l2
+              out = {
+                  'name': name,
+                  'apk_size': size,
+                  'apk_sha256': hashlib.sha256(open(apk,'rb').read()).hexdigest() if False else None,
+                  'licence_size': len(blob),
+                  'len1': l1, 'len2': l2,
+                  'licence_sha256': hashlib.sha256(blob).hexdigest(),
+                  'header_epk_sha256': hashlib.sha256(blob[0:32]).hexdigest(),
+                  'nonce_sha256': hashlib.sha256(blob[32:56]).hexdigest(),
+                  'fieldA_sha256': hashlib.sha256(blob[60:60+l1]).hexdigest(),
+                  'fieldB_sha256': hashlib.sha256(blob[60+l1:]).hexdigest(),
+                  'fieldA_head': blob[60:68].hex(),
+                  'fieldB_head': blob[60+l1:60+l1+8].hex(),
+              }
+              print(json.dumps(out, indent=2))
+              open('/tmp/licence-meta.json','w').write(json.dumps(out, indent=2))
+          PY
+          rm -f "$RUNNER_TEMP/nb.apk"
+          cat /tmp/licence-meta.json >> "$GITHUB_STEP_SUMMARY"
