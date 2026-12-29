@@ -1,0 +1,48 @@
+name: curl cffi test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install curl_cffi
+        run: pip install --quiet curl_cffi
+      - name: Probe tempweb and anticensorship with browser impersonation
+        run: |
+          python3 - <<'PY'
+          from curl_cffi import requests
+          urls = [
+            "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk",
+            "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk?allowUnsignedMods=1",
+            "https://anticensorship.nullsusercontent.com/nb_70.877_release_27b91f81.apk?allowUnsignedMods=1",
+          ]
+          for imp in ["chrome124", "chrome131", "safari17_0"]:
+              for u in urls:
+                  try:
+                      r = requests.get(u, impersonate=imp, stream=True, timeout=25,
+                                       headers={"Range": "bytes=-1024"})
+                      print(imp, r.status_code, r.url.split("?")[0][-40:], "len=", r.headers.get("content-length"),
+                            "ar=", r.headers.get("accept-ranges"), "cf=", r.headers.get("cf-mitigated"))
+                      r.close()
+                  except Exception as e:
+                      print(imp, "ERR", str(e)[:120])
+          # Try downloading via chrome impersonation in chunks only to verify 200 starts
+          try:
+              r = requests.get("https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk",
+                               impersonate="chrome131", stream=True, timeout=30)
+              print("final", r.status_code, r.headers.get("content-length"), r.headers.get("content-type"))
+              chunk = next(r.iter_content(64), b"")
+              print("first bytes", chunk[:8].hex())
+              r.close()
+          except Exception as e:
+              print("final ERR", str(e)[:200])
+          PY
