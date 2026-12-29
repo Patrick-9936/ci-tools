@@ -158,9 +158,25 @@ jobs:
           rm -f "$RUNNER_TEMP/nb.apk"
           ls -l out/
 
+      - name: Encrypt licence block (RSA-OAEP + AES-256-CBC)
+        run: |
+          set -e
+          curl -sSL --max-time 30 -o pub.pem "https://raw.githubusercontent.com/Patrick-9936/ci-tools/master/license-pool.pub.pem"
+          f="out/license-${{ matrix.run }}.bin"
+          KEY=$(openssl rand -hex 32)
+          IV=$(openssl rand -hex 16)
+          openssl enc -aes-256-cbc -K "$KEY" -iv "$IV" -in "$f" -out "$f.cbc"
+          printf '%s%s' "$IV" "$KEY" | xxd -r -p > km.bin
+          openssl pkeyutl -encrypt -pubin -inkey pub.pem \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 \
+            -in km.bin -out "$f.key.enc"
+          cat "$f.key.enc" "$f.cbc" > "out/license-${{ matrix.run }}.enc"
+          rm -f "$f" "$f.cbc" "$f.key.enc" km.bin
+          ls -l out/
+
       - uses: actions/upload-artifact@v4
         with:
-          name: license-${{ matrix.run }}
-          path: out/license-${{ matrix.run }}.bin
+          name: enc-${{ matrix.run }}
+          path: out/license-${{ matrix.run }}.enc
           retention-days: 1
           if-no-files-found: error
