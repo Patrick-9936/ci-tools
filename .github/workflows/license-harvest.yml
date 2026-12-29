@@ -17,10 +17,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: license-harvest
-  cancel-in-progress: false
-
 jobs:
   prepare:
     runs-on: ubuntu-latest
