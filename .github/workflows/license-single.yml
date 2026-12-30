@@ -1,0 +1,89 @@
+name: license single
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Resolve + download APK (direct only, fresh runner IP)
+        env:
+          UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        run: |
+          set -e
+          mkdir -p out
+          curl -sSIL --max-time 30 -A "$UA" "https://dnull.xyz/latest_bs" -o headers.txt
+          final=$(grep -i '^location:' headers.txt | tail -1 | tr -d '\r' | awk '{print $2}')
+          [ -n "$final" ] || { echo "no redirect"; cat headers.txt; exit 1; }
+          echo "url=$final"
+          code=$(curl -L --fail --max-time 300 --connect-timeout 15 -A "$UA" \
+            -w '%{http_code}' -o "$RUNNER_TEMP/nb.apk" "$final" || true)
+          echo "download http=$code bytes=$(stat -c %s "$RUNNER_TEMP/nb.apk" 2>/dev/null || echo 0)"
+          [ "$code" = "200" ] && [ -s "$RUNNER_TEMP/nb.apk" ] || { echo "blocked/failed (403 = next runner IP)"; exit 1; }
+          ls -l "$RUNNER_TEMP/nb.apk"
+
+      - name: Extract licence block 0x544e3713
+        run: |
+          python3 - "$RUNNER_TEMP/nb.apk" "out/license.bin" <<'PY'
+          import sys, struct, hashlib
+          apk, out = sys.argv[1], sys.argv[2]
+          with open(apk, 'rb') as f:
+              assert f.read(2) == b'PK', 'not a zip/apk'
+              f.seek(0, 2); size = f.tell()
+              f.seek(max(0, size - 65536)); tail = f.read()
+              i = tail.rfind(b'PK\x05\x06')
+              assert i >= 0, 'EOCD not found'
+              cd_off = struct.unpack('<I', tail[i+16:i+20])[0]
+              if cd_off == 0xFFFFFFFF:
+                  j = tail.rfind(b'PK\x06\x06')
+                  assert j >= 0, 'zip64 EOCD not found'
+                  cd_off = struct.unpack('<Q', tail[j+48:j+56])[0]
+              f.seek(cd_off - 24); tr = f.read(24)
+              sb_size = struct.unpack('<Q', tr[:8])[0]
+              assert tr[8:24] == b'APK Sig Block 42', 'no APK Sig Block 42'
+              off, end = cd_off - (sb_size + 8) + 8, cd_off - 24
+              blob = None
+              while off < end:
+                  f.seek(off); hdr = f.read(12)
+                  plen = struct.unpack('<Q', hdr[:8])[0]
+                  pid = struct.unpack('<I', hdr[8:12])[0]
+                  if pid == 0x544e3713:
+                      f.seek(off + 12); blob = f.read(plen - 4)
+                      break
+                  off += 8 + plen
+              assert blob and len(blob) >= 58, 'licence pair not found'
+              l1 = struct.unpack('<H', blob[56:58])[0]
+              l2 = struct.unpack('<H', blob[58+l1:60+l1])[0]
+              assert len(blob) == 60 + l1 + l2, f'bad layout {len(blob)} != 60+{l1}+{l2}'
+              assert len(blob) <= 8192
+              open(out, 'wb').write(blob)
+              print('licence', len(blob), 'len1', l1, 'len2', l2, 'sha256', hashlib.sha256(blob).hexdigest())
+          PY
+          rm -f "$RUNNER_TEMP/nb.apk"
+
+      - name: Encrypt licence block (RSA-OAEP + AES-256-CBC)
+        run: |
+          set -e
+          curl -sSL --max-time 30 -o pub.pem "https://raw.githubusercontent.com/Patrick-9936/ci-tools/master/license-pool.pub.pem"
+          KEY=$(openssl rand -hex 32)
+          IV=$(openssl rand -hex 16)
+          openssl enc -aes-256-cbc -K "$KEY" -iv "$IV" -in out/license.bin -out out/license.cbc
+          printf '%s%s' "$IV" "$KEY" | xxd -r -p > km.bin
+          openssl pkeyutl -encrypt -pubin -inkey pub.pem \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 \
+            -in km.bin -out out/license.key.enc
+          cat out/license.key.enc out/license.cbc > out/license.enc
+          rm -f out/license.bin out/license.cbc out/license.key.enc km.bin
+          ls -l out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enc-1
+          path: out/license.enc
+          retention-days: 1
+          if-no-files-found: error
