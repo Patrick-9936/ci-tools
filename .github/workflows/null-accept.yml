@@ -71,11 +71,19 @@ jobs:
                               try:
                                   ws = websocket.create_connection(t["webSocketDebuggerUrl"], timeout=5)
                                   ws.send(json.dumps({"id": 1, "method": "Network.getAllCookies"}))
+                                  ua = None
                                   while True:
                                       msg = json.loads(ws.recv())
                                       if msg.get("id") == 1:
                                           cookies = msg.get("result", {}).get("cookies", [])
                                           break
+                                  ws.send(json.dumps({"id": 2, "method": "Runtime.evaluate", "params": {"expression": "navigator.userAgent", "returnByValue": True}}))
+                                  while True:
+                                      msg = json.loads(ws.recv())
+                                      if msg.get("id") == 2:
+                                          ua = msg.get("result", {}).get("result", {}).get("value")
+                                          break
+                                  print("ua", ua, flush=True)
                                   break
                               except Exception as e:
                                   print("cdp err", str(e)[:120], flush=True)
@@ -93,12 +101,17 @@ jobs:
 
           if not cookies:
               raise RuntimeError("no cookies captured")
+          # UA captured inside try block via ws; fallback if variable scoping issue
+          try:
+              ua
+          except NameError:
+              ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
           # build cookie header per domain; send all cookies (Chrome cookies for nullsusercontent/dnull etc)
           cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
           # Confirm we have a nullsusercontent/dnull cookie of interest
           url = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
           headers = {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "User-Agent": ua,
               "Accept": "*/*",
               "Cookie": cookie_hdr,
               "Referer": "https://dnull.xyz/",
