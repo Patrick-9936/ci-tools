@@ -9,61 +9,67 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
-      - name: Setup Python 3.12 + Playwright Firefox/WebKit
+      - name: Install xvfb xdotool
         run: |
           set -e
-          python3 -m pip install --quiet --disable-pip-version-check playwright
-          python3 -m playwright install --with-deps firefox webkit
-          echo "104.18.16.146 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
-      - name: Test Firefox and WebKit on CF challenge
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xdotool imagemagick
+      - name: Test TZ matched WARP chrome
         run: |
           set -e
-          mkdir -p debug
+          mkdir -p wp debug
+          cd wp
+          curl -sSL -m 60 -o usque.zip "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip"
+          unzip -o -q usque.zip
+          chmod +x usque
+          printf 'y\n' | ./usque register -n runner >/dev/null 2>&1
+          (./usque l4-socks -b 127.0.0.1 -p 1081 > usque-l4.log 2>&1 &)
+          sleep 5
+          cd ..
           xvfb-run -a -s "-screen 0 1920x1080x24" python3 - <<'PY'
-          import asyncio, subprocess
-          from playwright.async_api import async_playwright
-          async def run(p, name):
-              print("===== BROWSER", name, flush=True)
-              bt = getattr(p, name)
+          import os, signal, subprocess, time
+          os.environ["TZ"] = "America/Chicago"
+          time.tzset()
+          def titles():
               try:
-                  browser = await bt.launch(headless=False, args=[] if name != "firefox" else [])
+                  r = subprocess.run(["xdotool","search","--name","Google Chrome","getwindowname","%@"], capture_output=True, text=True, timeout=5)
+                  return r.stdout.strip().replace("\n","|")
               except Exception as e:
-                  print("LAUNCH_ERR", str(e)[:300], flush=True); return
-              ctx = await browser.new_context(locale="en-US", viewport={"width":1366,"height":768}, accept_downloads=True)
-              page = await ctx.new_page()
-              downloads = []
-              page.on("download", lambda d: downloads.append(d))
+                  return "ERR "+str(e)[:60]
+          for label, px in [("direct", None), ("warp", "socks5://127.0.0.1:1081")]:
+              print("===== MODE", label, flush=True)
+              subprocess.run(["rm","-rf","prof"]); os.makedirs("prof/Default", exist_ok=True); os.makedirs("dl", exist_ok=True)
+              with open("prof/Default/Preferences","w") as f:
+                  f.write('{"download":{"default_directory":"%s","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}' % os.path.abspath("dl"))
+              args = ["google-chrome", f"--user-data-dir={os.path.abspath('prof')}",
+                      "--no-first-run","--no-default-browser-check","--window-size=1366,768",
+                      "--window-position=40,40","--lang=en-US","--accept-lang=en-US,en"]
+              if px: args.append(f"--proxy-server={px}")
+              args.append("https://dnull.xyz/latest_bs")
+              logf = open(f"debug/chrome-{label}.log","w")
+              env = dict(os.environ, TZ="America/Chicago", LANG="en_US.UTF-8")
+              p = subprocess.Popen(args, stdout=logf, stderr=logf, start_new_session=True, env=env)
               try:
-                  await page.goto("https://dnull.xyz/latest_bs", wait_until="domcontentloaded", timeout=60000)
-              except Exception as e:
-                  print("GOTO_NOTE", str(e)[:150], flush=True)
-              passed = False
-              for i in range(8):
-                  await page.wait_for_timeout(3000)
-                  try:
-                      title = await page.title(); txt = await page.locator("body").inner_text(timeout=1000)
-                  except Exception as e:
-                      title, txt = "ERR", str(e)[:80]
-                  print(f"T={(i+1)*3} title={title!r} url={page.url[:100]} dl={len(downloads)} txt={txt[:90]!r}", flush=True)
-                  if downloads: passed = True; break
-                  if title and "just a moment" not in title.lower(): passed = True; break
-              cookies = await ctx.cookies()
-              print("PASSED", passed, "COOKIES", [(c["name"], c["domain"]) for c in cookies], flush=True)
-              ua = await page.evaluate("navigator.userAgent")
-              ck = [c for c in cookies if "nullsusercontent" in c["domain"] or "cloudflare" in c["domain"]]
-              ck_hdr = "; ".join(f"{c['name']}={c['value']}" for c in ck)
-              r = subprocess.run(["curl","-sS","-m","30","-A",ua,"-H",f"Cookie: {ck_hdr}","-H","Range: bytes=0-1023","-D","-","-o",f"debug/chunk-{name}.bin","https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"], capture_output=True, text=True)
-              print("CURL_OUT", r.stdout[:900].replace("\r",""), "ERR", r.stderr[:120], flush=True)
-              try: await page.screenshot(path=f"debug/{name}.png")
-              except Exception: pass
-              await browser.close()
-          async def main():
-              async with async_playwright() as p:
-                  await run(p, "firefox")
-                  await run(p, "webkit")
-          asyncio.run(main())
+                  for i in range(8):
+                      time.sleep(4)
+                      for x,y in [(300,300),(520,380),(700,450)]:
+                          subprocess.run(["xdotool","mousemove",str(x),str(y)], capture_output=True); time.sleep(0.15)
+                      tt = titles(); dl = [(f, os.path.getsize(os.path.join("dl", f))) for f in os.listdir("dl")]
+                      print(f"T={(i+1)*4} title={tt!r} dl={dl}", flush=True)
+                      if dl: print("DOWNLOAD_STARTED", flush=True); break
+                      if tt and "Just a moment" not in tt and "Untitled" not in tt and "Google Chrome" in tt:
+                          print("TITLE_OK", tt, flush=True); break
+                  subprocess.run(["import","-window","root",f"debug/shot-{label}.png"], capture_output=True)
+              finally:
+                  try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                  except Exception: pass
+                  time.sleep(1)
+                  try: os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                  except Exception: pass
+                  logf.close()
+          print("DONE", flush=True)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
