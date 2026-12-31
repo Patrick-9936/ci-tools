@@ -62,6 +62,23 @@ jobs:
           if ($len -lt 1300000000 -or $head -ne "PK") { Write-Output "FAILED: bad apk"; exit 1 }
           Write-Output "APK_PATH=$($apk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Diag apk info
+        shell: bash
+        run: |
+          python3 - "$APK_PATH" <<PY
+          import sys, zipfile, hashlib
+          z=zipfile.ZipFile(sys.argv[1]); names=z.namelist()
+          print("ENTRIES", len(names))
+          for n in names:
+              if "fingerprint" in n.lower(): print("FPNAME", n)
+          for n in ["assets/fingerprint.json", "fingerprint.json"]:
+              try: print("FP", n, z.read(n)[:600])
+              except Exception as e: pass
+          try:
+              d=z.read("lib/arm64-v8a/libg.so"); print("LIBG", hashlib.sha256(d).hexdigest(), len(d))
+          except Exception as e: print("LIBG ERR", e)
+          PY
+
       - name: Extract licence block 0x544e3713
         shell: bash
         run: |
