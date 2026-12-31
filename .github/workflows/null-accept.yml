@@ -29,7 +29,7 @@ jobs:
           path: client
 
       - name: Get cleared cookies and download APK without Accept-Language
-        shell: pwsh
+        shell: bash
         run: |
           $ErrorActionPreference = "Stop"
           python3 -m pip install --quiet --disable-pip-version-check websocket-client requests
