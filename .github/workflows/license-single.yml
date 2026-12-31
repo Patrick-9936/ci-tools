@@ -78,6 +78,13 @@ jobs:
               d=z.read("lib/arm64-v8a/libg.so"); print("LIBG", hashlib.sha256(d).hexdigest(), len(d))
           except Exception as e: print("LIBG ERR", e)
           PY
+          python3 -m pip install --quiet --disable-pip-version-check androguard
+          python3 - "$APK_PATH" <<PY2
+          import sys
+          from androguard.core.apk import APK
+          a=APK(sys.argv[1])
+          print("VER", a.get_androidversion_name(), a.get_androidversion_code(), a.get_package())
+          PY2
 
       - name: Extract licence block 0x544e3713
         shell: bash
