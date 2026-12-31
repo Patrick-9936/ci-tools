@@ -1,0 +1,130 @@
+name: update runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      lang:
+        description: client lang
+        required: false
+        default: en
+      url:
+        description: entry url
+        required: false
+        default: "https://nulls.gg/dn/update-brawl"
+
+permissions:
+  contents: read
+
+jobs:
+  login:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Checkout headless client 0.6.0
+        uses: actions/checkout@v4
+        with:
+          repository: Patrick-9936/nulls-headless-client
+          ref: main
+          path: client
+
+      - name: Download APK via real Chrome (passes CF challenge)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $chrome = @("C:\Program Files\Google\Chrome\Application\chrome.exe","C:\Program Files (x86)\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $chrome) { throw "Chrome not found" }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $prof = Join-Path $env:RUNNER_TEMP "prof"
+          $dl = Join-Path $env:RUNNER_TEMP "dl"
+          Remove-Item -Recurse -Force $prof,$dl -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "$prof\Default",$dl | Out-Null
+          $dlJson = $dl.Replace('\','\\')
+          $prefs = '{"download":{"default_directory":"' + $dlJson + '","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":false,"enhanced":false},"profile":{"exit_type":"Normal","exited_cleanly":true}}'
+          Set-Content -Path "$prof\Default\Preferences" -Value $prefs -Encoding UTF8
+          $args = @("--user-data-dir=$prof","--no-first-run","--no-default-browser-check","--window-size=1366,768","--lang=en-US","--safebrowsing-disable-download-protection","--safebrowsing-disable-auto-update","--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble","${{ inputs.url || 'https://nulls.gg/dn/update-brawl' }}")
+          $p = Start-Process -FilePath $chrome -ArgumentList $args -PassThru
+          Write-Output "chrome pid=$($p.Id)"
+          $apk = $null
+          for ($i=0; $i -lt 160; $i++) {
+            Start-Sleep -Seconds 3
+            $files = Get-ChildItem $dl -ErrorAction SilentlyContinue
+            $crd = $files | Where-Object { $_.Name -like "*.crdownload" }
+            $done = $files | Where-Object { ($_.Length -gt 1300000000) }
+            if ($done -and -not $crd) { $apk = $done | Select-Object -First 1; break }
+          }
+          Stop-Process -Name chrome -Force -ErrorAction SilentlyContinue
+          $allfiles = Get-ChildItem $dl -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name):$($_.Length)" }
+          Write-Output "final files=[$($allfiles -join ',')]"
+          if (-not $apk) { Write-Output "FAILED: no apk"; exit 1 }
+          $len = (Get-Item $apk.FullName).Length
+          Write-Output "download file=$($apk.Name) bytes=$len"
+          Write-Output "APK_PATH=$($apk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Extract licence block 0x544e3713
+        shell: bash
+        run: |
+          set -e
+          python3 - "$APK_PATH" "out/license.bin" <<'PY'
+          import sys, struct, hashlib
+          apk, out = sys.argv[1], sys.argv[2]
+          with open(apk, 'rb') as f:
+              assert f.read(2) == b'PK', 'not a zip/apk'
+              f.seek(0, 2); size = f.tell()
+              f.seek(max(0, size - 65536)); tail = f.read()
+              i = tail.rfind(b'PK\x05\x06')
+              assert i >= 0, 'EOCD not found'
+              cd_off = struct.unpack('<I', tail[i+16:i+20])[0]
+              if cd_off == 0xFFFFFFFF:
+                  j = tail.rfind(b'PK\x06\x06')
+                  assert j >= 0, 'zip64 EOCD not found'
+                  cd_off = struct.unpack('<Q', tail[j+48:j+56])[0]
+              f.seek(cd_off - 24); tr = f.read(24)
+              sb_size = struct.unpack('<Q', tr[:8])[0]
+              assert tr[8:24] == b'APK Sig Block 42', 'no APK Sig Block 42'
+              off, end = cd_off - (sb_size + 8) + 8, cd_off - 24
+              blob = None
+              while off < end:
+                  f.seek(off); hdr = f.read(12)
+                  plen = struct.unpack('<Q', hdr[:8])[0]
+                  pid = struct.unpack('<I', hdr[8:12])[0]
+                  if pid == 0x544e3713:
+                      f.seek(off + 12); blob = f.read(plen - 4)
+                      break
+                  off += 8 + plen
+              assert blob and len(blob) >= 58, 'licence pair not found'
+              l1 = struct.unpack('<H', blob[56:58])[0]
+              l2 = struct.unpack('<H', blob[58+l1:60+l1])[0]
+              assert len(blob) == 60 + l1 + l2, 'bad layout %d != 60+%d+%d' % (len(blob), l1, l2)
+              open(out, 'wb').write(blob)
+              print('licence', len(blob), 'len1', l1, 'len2', l2, 'sha256', hashlib.sha256(blob).hexdigest())
+          PY
+          ls -l out/
+
+      - name: Login from same runner IP
+        shell: bash
+        run: |
+          set -e
+          cd client
+          npm ci --no-audit --no-fund
+          mkdir -p accounts
+          NAME="Rn$(date +%s)"
+          echo "NAME=$NAME"
+          set +e
+          node Program.js create-account --account accounts/runner.json --name "$NAME" --license-file ../out/license.bin --once --lang "${{ inputs.lang || 'en' }}" > ../login.log 2>&1
+          rc=$?
+          set -e
+          echo "EXIT=$rc"
+          grep -E "license|licence|sent type|recv type|LoginFailed|LoginOk|Home|online|error|resp computed|SDK challenge|created|name|hi|lo" ../login.log | tail -120 || true
+          echo "---- tail ----"
+          tail -40 ../login.log || true
+          exit $rc
