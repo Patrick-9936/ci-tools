@@ -126,6 +126,17 @@ jobs:
                   cookies = await context.cookies()
                   if cf_cleared(cookies):
                       log(f"[{tag}] cf_clearance for nullsusercontent acquired")
+                      for _ in range(15):
+                          if downloads:
+                              return browser, context, downloads, final_url, True
+                          try:
+                              t = await page.title()
+                          except Exception:
+                              t = ""
+                          if "__cf_chl_rt_tk" not in page.url or "just a moment" not in t.lower():
+                              log(f"[{tag}] challenge settled title={t!r} url={page.url[:120]}")
+                              break
+                          await asyncio.sleep(1)
                       return browser, context, downloads, final_url, True
                   try:
                       title = await page.title()
@@ -150,6 +161,20 @@ jobs:
               return browser, context, downloads, final_url, False
 
           async def save_via_browser_or_curl(context, page, downloads, final_url, ua, tag):
+              if not downloads:
+                  log(f"[{tag}] navigating to apk url={final_url}")
+                  try:
+                      resp = await page.goto(final_url, wait_until="commit", timeout=120000)
+                      if resp:
+                          log(f"[{tag}] apk nav http={resp.status} ct={resp.headers.get('content-type')} cd={resp.headers.get('content-disposition')}")
+                      else:
+                          log(f"[{tag}] apk nav returned no response")
+                  except Exception as e:
+                      log(f"[{tag}] goto apk note: {e}")
+                  for _ in range(45):
+                      if downloads:
+                          break
+                      await asyncio.sleep(2)
               if downloads:
                   d = downloads[-1]
                   log(f"[{tag}] browser download suggested={d.suggested_filename}")
@@ -159,33 +184,15 @@ jobs:
                           return True
                   except Exception as e:
                       log(f"[{tag}] download save error: {e}")
-              # navigate to clean apk url from browser context
-              try:
-                  if page.url.split("?")[0] != final_url:
-                      try:
-                          await page.goto(final_url, wait_until="commit", timeout=120000)
-                      except Exception as e:
-                          log(f"[{tag}] goto apk note: {e}")
-                  for _ in range(45):
-                      if downloads:
-                          break
-                      await asyncio.sleep(2)
-                  if downloads:
-                      d = downloads[-1]
-                      log(f"[{tag}] browser download (2nd) suggested={d.suggested_filename}")
-                      await d.save_as(OUT)
-                      if os.path.exists(OUT) and os.path.getsize(OUT) > 0:
-                          return True
-              except Exception as e:
-                  log(f"[{tag}] browser download path error: {e}")
-              # curl with browser cookies
-              cookies = await context.cookies()
+              # curl with cookies applicable to the apk url
+              cookies = await context.cookies(final_url)
               cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
               log(f"[{tag}] curl fallback cookies={[(c['name'], c.get('domain')) for c in cookies]}")
               r = subprocess.run([
                   "curl", "-sS", "-L", "--fail", "--max-time", "900",
                   "--connect-timeout", "20", "-A", ua,
                   "-H", f"Cookie: {cookie_hdr}",
+                  "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,application/octet-stream,*/*;q=0.8",
                   "-w", "%{http_code}", "-o", OUT, final_url,
               ], capture_output=True, text=True)
               log(f"[{tag}] curl fallback rc={r.returncode} http={r.stdout.strip()} err={r.stderr.strip()[:300]}")
