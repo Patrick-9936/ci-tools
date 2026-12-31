@@ -9,72 +9,40 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
-      - name: Install xvfb xdotool
+      - name: Probe proxy fetchers for range access
         run: |
           set -e
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb xdotool imagemagick
-      - name: Test TZ matched WARP chrome
+          TARGET="https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+          ENC=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$TARGET")
+          cat > urls.txt <<EOF
+          direct|$TARGET
+          anticensorship|https://anticensorship.nullsusercontent.com/nb_70.877_release_27b91f81.apk?allowUnsignedMods=1
+          dnull_path1|https://dnull.xyz/fpapk/nb_70.877_release_27b91f81.apk
+          dnull_path2|https://dnull.xyz/nb_70.877_release_27b91f81.apk
+          translate|https://tempweb-nullsusercontent-com.translate.goog/fpapk/nb_70.877_release_27b91f81.apk?_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en
+          allorigins|https://api.allorigins.win/raw?url=$ENC
+          codetabs|https://api.codetabs.com/v1/proxy?quest=$TARGET
+          corsproxy_io|https://corsproxy.io/?url=$ENC
+          isomorphic|https://cors.isomorphic-git.org/$TARGET
+          thingproxy|https://thingproxy.freeboard.io/fetch/$TARGET
+          cors_lol|https://api.cors.lol/?url=$ENC
+          cors_sh|https://proxy.cors.sh/$TARGET
+          corsworkers|https://test.cors.workers.dev/?$TARGET
+          yacdn|https://yacdn.org/proxy/$TARGET
+          jina|https://r.jina.ai/http://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk
+          EOF
+          while IFS='|' read -r name url; do
+            [ -n "$name" ] || continue
+            out=$(curl -sS -m 15 --connect-timeout 5 -r 0-1023 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" -D /tmp/h.txt -o /tmp/b.bin -w '%{http_code} %{size_download} %{content_type}' "$url" 2>/tmp/e.txt || true)
+            echo "== $name RESULT: $out ERR: $(head -c 120 /tmp/e.txt)"
+            grep -iE "^(HTTP/|content-range|content-length|content-type|location|cf-mitigated)" /tmp/h.txt | head -n 8 || true
+            head -c 24 /tmp/b.bin 2>/dev/null | od -An -tc | head -n 2 || true
+          done < urls.txt
+      - name: Check alternate dnull endpoints
         run: |
-          set -e
-          mkdir -p wp debug
-          cd wp
-          curl -sSL -m 60 -o usque.zip "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip"
-          unzip -o -q usque.zip
-          chmod +x usque
-          printf 'y\n' | ./usque register -n runner >/dev/null 2>&1
-          (./usque l4-socks -b 127.0.0.1 -p 1081 > usque-l4.log 2>&1 &)
-          sleep 5
-          cd ..
-          xvfb-run -a -s "-screen 0 1920x1080x24" python3 - <<'PY'
-          import os, signal, subprocess, time
-          os.environ["TZ"] = "America/Chicago"
-          time.tzset()
-          def titles():
-              try:
-                  r = subprocess.run(["xdotool","search","--name","Google Chrome","getwindowname","%@"], capture_output=True, text=True, timeout=5)
-                  return r.stdout.strip().replace("\n","|")
-              except Exception as e:
-                  return "ERR "+str(e)[:60]
-          for label, px in [("direct", None), ("warp", "socks5://127.0.0.1:1081")]:
-              print("===== MODE", label, flush=True)
-              subprocess.run(["rm","-rf","prof"]); os.makedirs("prof/Default", exist_ok=True); os.makedirs("dl", exist_ok=True)
-              with open("prof/Default/Preferences","w") as f:
-                  f.write('{"download":{"default_directory":"%s","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}' % os.path.abspath("dl"))
-              args = ["google-chrome", f"--user-data-dir={os.path.abspath('prof')}",
-                      "--no-first-run","--no-default-browser-check","--window-size=1366,768",
-                      "--window-position=40,40","--lang=en-US","--accept-lang=en-US,en"]
-              if px: args.append(f"--proxy-server={px}")
-              args.append("https://dnull.xyz/latest_bs")
-              logf = open(f"debug/chrome-{label}.log","w")
-              env = dict(os.environ, TZ="America/Chicago", LANG="en_US.UTF-8")
-              p = subprocess.Popen(args, stdout=logf, stderr=logf, start_new_session=True, env=env)
-              try:
-                  for i in range(8):
-                      time.sleep(4)
-                      for x,y in [(300,300),(520,380),(700,450)]:
-                          subprocess.run(["xdotool","mousemove",str(x),str(y)], capture_output=True); time.sleep(0.15)
-                      tt = titles(); dl = [(f, os.path.getsize(os.path.join("dl", f))) for f in os.listdir("dl")]
-                      print(f"T={(i+1)*4} title={tt!r} dl={dl}", flush=True)
-                      if dl: print("DOWNLOAD_STARTED", flush=True); break
-                      if tt and "Just a moment" not in tt and "Untitled" not in tt and "Google Chrome" in tt:
-                          print("TITLE_OK", tt, flush=True); break
-                  subprocess.run(["import","-window","root",f"debug/shot-{label}.png"], capture_output=True)
-              finally:
-                  try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-                  except Exception: pass
-                  time.sleep(1)
-                  try: os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-                  except Exception: pass
-                  logf.close()
-          print("DONE", flush=True)
-          PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: raw-debug
-          path: debug/
-          retention-days: 1
-          if-no-files-found: warn
+          for p in /robots.txt /latest_bs /latest /api/latest_bs /fpapk/; do
+            echo "== $p"
+            curl -sS -m 15 -A "Mozilla/5.0" -D - -o /dev/null "https://dnull.xyz$p" | head -n 12 || true
+          done
