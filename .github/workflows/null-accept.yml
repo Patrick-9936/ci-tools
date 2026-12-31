@@ -31,7 +31,6 @@ jobs:
       - name: Get cleared cookies and download APK without Accept-Language
         shell: bash
         run: |
-          $ErrorActionPreference = "Stop"
           python3 -m pip install --quiet --disable-pip-version-check websocket-client requests
           New-Item -ItemType Directory -Force -Path out | Out-Null
           python3 - <<'PY'
@@ -96,7 +95,6 @@ jobs:
               raise RuntimeError("no cookies captured")
           # build cookie header per domain; send all cookies (Chrome cookies for nullsusercontent/dnull etc)
           cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
-          open("/tmp/cookies.txt", "w").write(cookie_hdr)
           # Confirm we have a nullsusercontent/dnull cookie of interest
           url = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
           headers = {
