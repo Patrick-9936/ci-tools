@@ -20,6 +20,13 @@ jobs:
           set -e
           python3 -m pip install --quiet --disable-pip-version-check patchright
           if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
+      - name: Check DNS and switch to public resolvers
+        run: |
+          echo "== before"; cat /etc/resolv.conf; (getent hosts brunhild.challenges.cloudflare.com || echo "before: noresolve")
+          (dig +short brunhild.challenges.cloudflare.com 2>/dev/null || nslookup brunhild.challenges.cloudflare.com 2>/dev/null || true)
+          sudo rm -f /etc/resolv.conf
+          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' | sudo tee /etc/resolv.conf
+          echo "== after"; (getent hosts brunhild.challenges.cloudflare.com || echo "after: noresolve")
       - name: Debug CF page with console/network
         run: |
           set -e
@@ -42,18 +49,18 @@ jobs:
                   page.on("requestfailed", lambda r: print("REQFAIL", r.url[:200], r.failure, flush=True))
                   def on_resp(r):
                       if any(k in r.url for k in ["challenge", "cdn-cgi", "turnstile", "nullsusercontent"]):
-                          print("RESP", r.status, r.url[:200], flush=True)
+                          print("RESP", r.status, r.url[:160], flush=True)
                   page.on("response", on_resp)
                   await page.goto("https://dnull.xyz/latest_bs", wait_until="domcontentloaded", timeout=90000)
-                  for i in range(6):
+                  for i in range(10):
                       await page.wait_for_timeout(5000)
                       print(f"T={i*5+5} title={await page.title()!r} url={page.url[:150]}", flush=True)
                       try:
                           txt = await page.locator("body").inner_text(timeout=1000)
-                          print("TXT", txt[:500].replace("\n"," | "), flush=True)
+                          print("TXT", txt[:300].replace("\n"," | "), flush=True)
                       except Exception as e:
                           print("TXTERR", str(e)[:100], flush=True)
-                  await page.screenshot(path="debug/shot3.png")
+                  await page.screenshot(path="debug/shot4.png")
                   cookies = await ctx.cookies()
                   print("COOKIES", [(c["name"], c["domain"], c["value"][:20]) for c in cookies], flush=True)
                   print("FRAMES", [(f.url[:150]) for f in page.frames], flush=True)
