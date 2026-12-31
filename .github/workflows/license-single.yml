@@ -9,23 +9,181 @@ permissions:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
-      - name: Resolve + download APK (direct only, fresh runner IP)
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Playwright + Chromium
+        run: |
+          set -e
+          python3 -m pip install --quiet --disable-pip-version-check playwright
+          python3 -m playwright install --with-deps chromium
+          python3 -c "import playwright; print('playwright ready')"
+
+      - name: Resolve + download APK (browser CF challenge on fresh runner IP)
         env:
           UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         run: |
           set -e
           mkdir -p out
-          curl -sSIL --max-time 30 -A "$UA" "https://dnull.xyz/latest_bs" -o headers.txt
-          final=$(grep -i '^location:' headers.txt | tail -1 | tr -d '\r' | awk '{print $2}')
-          [ -n "$final" ] || { echo "no redirect"; cat headers.txt; exit 1; }
-          echo "url=$final"
-          code=$(curl -L --fail --max-time 300 --connect-timeout 15 -A "$UA" \
-            -w '%{http_code}' -o "$RUNNER_TEMP/nb.apk" "$final" || true)
-          echo "download http=$code bytes=$(stat -c %s "$RUNNER_TEMP/nb.apk" 2>/dev/null || echo 0)"
-          [ "$code" = "200" ] && [ -s "$RUNNER_TEMP/nb.apk" ] || { echo "blocked/failed (403 = next runner IP)"; exit 1; }
+          python3 - "$RUNNER_TEMP/nb.apk" <<'PY'
+          import asyncio, hashlib, os, subprocess, sys, time
+          from playwright.async_api import async_playwright
+
+          ENTRY = "https://dnull.xyz/latest_bs"
+          UA = os.environ.get("UA") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          OUT = sys.argv[1]
+          if os.path.exists(OUT):
+              os.remove(OUT)
+
+          def log(m):
+              print(m, flush=True)
+
+          async def solve(browser, context, page, downloads):
+              final_url = None
+              try:
+                  resp = await page.goto(ENTRY, wait_until="domcontentloaded", timeout=90000)
+                  if resp:
+                      log(f"entry http={resp.status} url={page.url}")
+                  final_url = page.url
+              except Exception as e:
+                  log(f"entry goto note: {e}")
+                  final_url = page.url
+
+              deadline = time.time() + 120
+              cleared = False
+              while time.time() < deadline:
+                  if downloads:
+                      log("download event started before clearance wait finished")
+                      return final_url
+                  cookies = await context.cookies()
+                  names = sorted({c["name"] for c in cookies})
+                  cf = [c for c in cookies if c["name"] == "cf_clearance"]
+                  if cf:
+                      log(f"cf_clearance acquired domain={cf[0].get('domain')} cookies={names}")
+                      cleared = True
+                      break
+                  try:
+                      title = await page.title()
+                  except Exception:
+                      title = ""
+                  if "just a moment" not in title.lower() and "attention required" not in title.lower() and title:
+                      # challenge may have finished without cf_clearance or page already navigated
+                      log(f"title after load: {title!r} url={page.url}")
+                      if page.url and page.url != ENTRY:
+                          cleared = True
+                          break
+                  await asyncio.sleep(2)
+
+              if not cleared and not downloads:
+                  try:
+                      title = await page.title()
+                      body = (await page.content())[:400].replace("\n", " ")
+                  except Exception:
+                      title, body = "", ""
+                  log(f"CHALLENGE NOT PASSED title={title!r} url={page.url} body={body!r}")
+                  return final_url
+
+              if not final_url or final_url == ENTRY:
+                  final_url = page.url
+              log(f"final_url={final_url}")
+
+              if downloads:
+                  return final_url
+
+              try:
+                  await page.goto(final_url, wait_until="commit", timeout=120000)
+              except Exception as e:
+                  log(f"goto apk note: {e}")
+
+              for _ in range(90):
+                  if downloads:
+                      break
+                  await asyncio.sleep(2)
+              return final_url
+
+          async def main():
+              async with async_playwright() as p:
+                  launch_args = [
+                      "--no-sandbox",
+                      "--disable-dev-shm-usage",
+                      "--disable-blink-features=AutomationControlled",
+                  ]
+                  browser = None
+                  try:
+                      browser = await p.chromium.launch(channel="chromium", headless=True, args=launch_args)
+                      log("launched chromium channel=chromium headless=new")
+                  except Exception as e:
+                      log(f"channel chromium launch failed ({e}), using bundled")
+                      browser = await p.chromium.launch(headless=True, args=launch_args)
+                  context = await browser.new_context(
+                      user_agent=UA,
+                      viewport={"width": 1366, "height": 900},
+                      locale="en-US",
+                      timezone_id="Europe/London",
+                      accept_downloads=True,
+                      extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+                  )
+                  await context.add_init_script("""
+                      Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+                      Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
+                      Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+                      window.chrome = window.chrome || {runtime: {}};
+                  """)
+                  downloads = []
+                  page = await context.new_page()
+                  page.on("download", lambda d: downloads.append(d))
+
+                  final_url = await solve(browser, context, page, downloads)
+
+                  saved = False
+                  if downloads:
+                      d = downloads[-1]
+                      log(f"browser download suggested={d.suggested_filename}")
+                      try:
+                          await d.save_as(OUT)
+                          saved = os.path.exists(OUT) and os.path.getsize(OUT) > 0
+                      except Exception as e:
+                          log(f"download save error: {e}")
+
+                  if not saved:
+                      cookies = await context.cookies()
+                      cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+                      log(f"browser download unavailable, curl fallback cookies={[c['name'] for c in cookies]}")
+                      r = subprocess.run([
+                          "curl", "-sS", "-L", "--fail", "--max-time", "900",
+                          "--connect-timeout", "20", "-A", UA,
+                          "-H", f"Cookie: {cookie_hdr}",
+                          "-w", "%{http_code}", "-o", OUT, final_url,
+                      ], capture_output=True, text=True)
+                      log(f"curl fallback rc={r.returncode} http={r.stdout.strip()} err={r.stderr.strip()[:300]}")
+
+                  try:
+                      await browser.close()
+                  except Exception:
+                      pass
+
+                  if not os.path.exists(OUT):
+                      log("FAILED: no output file")
+                      sys.exit(1)
+                  size = os.path.getsize(OUT)
+                  with open(OUT, "rb") as f:
+                      head = f.read(4)
+                  log(f"download bytes={size} head={head!r}")
+                  if size < 100_000_000 or head[:2] != b"PK":
+                      log("FAILED: not an apk")
+                      sys.exit(1)
+
+          asyncio.run(main())
+          PY
+          code=0
+          [ -s "$RUNNER_TEMP/nb.apk" ] || code=1
+          echo "download http=$([ "$code" = 0 ] && echo 200 || echo 403) bytes=$(stat -c %s "$RUNNER_TEMP/nb.apk" 2>/dev/null || echo 0)"
           ls -l "$RUNNER_TEMP/nb.apk"
+          exit $code
 
       - name: Extract licence block 0x544e3713
         run: |
