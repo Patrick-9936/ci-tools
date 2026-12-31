@@ -15,54 +15,105 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install nodriver + chrome deps + xvfb
+      - name: Install xvfb + websocket-client
         run: |
           set -e
-          python3 -m pip install --quiet --disable-pip-version-check nodriver
+          python3 -m pip install --quiet --disable-pip-version-check websocket-client
           if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
           google-chrome --version || true
       - name: Map brunhild to IPv4
         run: |
           echo "104.18.16.146 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
           getent ahostsv4 brunhild.challenges.cloudflare.com || true
-      - name: Debug CF with nodriver
+      - name: Raw Chrome no automation CDP attached during challenge
         run: |
           set -e
-          mkdir -p debug
+          mkdir -p debug dl prof/Default
+          cat > prof/Default/Preferences <<'JSON'
+          {"download":{"default_directory":"REPL_DL","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true}}
+          JSON
+          sed -i "s#REPL_DL#$PWD/dl#" prof/Default/Preferences
           xvfb-run -a python3 - <<'PY'
-          import asyncio, subprocess, json
-          import nodriver as uc
-          async def main():
-              browser = await uc.start(headless=False, no_sandbox=True, browser_args=["--window-size=1366,900"])
-              try:
-                  page = await browser.get("https://dnull.xyz/latest_bs")
-                  for i in range(12):
-                      await page.sleep(3)
-                      try:
-                          title = await page.evaluate("document.title")
-                          url = page.url
-                          txt = await page.evaluate("document.body ? document.body.innerText.slice(0,180) : ''")
-                      except Exception as e:
-                          title, url, txt = f"ERR {str(e)[:80]}", "", ""
-                      print(f"T={i*3+3} title={title!r} url={url[:140]} txt={txt[:140]!r}", flush=True)
-                      if title and "just a moment" not in title.lower():
-                          break
-                  cookies = await browser.cookies.get_all()
-                  ck = [(c.name, c.domain, (c.value or "")[:20]) for c in cookies]
-                  print("COOKIES", ck, flush=True)
-                  ua = await page.evaluate("navigator.userAgent")
-                  print("UA", ua, flush=True)
-                  final = url.split("?")[0] if url.startswith("http") else "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
-                  cookie_hdr = "; ".join(f"{c.name}={c.value}" for c in cookies if "nullsusercontent" in (c.domain or "") or "cloudflare" in (c.domain or ""))
-                  print("FINAL", final, "COOKIE_NAMES", [c.name for c in cookies], flush=True)
-                  r = subprocess.run(["curl","-sS","-m","30","-A",ua,"-H",f"Cookie: {cookie_hdr}","-H","Range: bytes=0-1023","-D","-","-o","/tmp/chunk.bin",final], capture_output=True, text=True)
-                  print("CURL_HEADERS", r.stdout[:1500], "ERR", r.stderr[:200], flush=True)
+          import json, os, subprocess, time, urllib.request, glob
+          import websocket
+          prof = os.path.abspath("prof")
+          dl = os.path.abspath("dl")
+          cmd = ["google-chrome",
+                 f"--user-data-dir={prof}",
+                 "--no-first-run", "--no-default-browser-check",
+                 "--disable-dev-shm-usage",
+                 "--window-size=1366,900",
+                 "--remote-debugging-port=9222",
+                 "--remote-allow-origins=*",
+                 "--disable-features=Translate,MediaRouter",
+                 "https://dnull.xyz/latest_bs"]
+          logf = open("debug/chrome.log", "w")
+          p = subprocess.Popen(cmd, stdout=logf, stderr=logf)
+          print("chrome pid", p.pid, "dl", dl, flush=True)
+          cookies = []
+          try:
+              for i in range(12):
+                  time.sleep(5)
                   try:
-                      print("CHUNK", open("/tmp/chunk.bin","rb").read(16), flush=True)
+                      targets = json.load(urllib.request.urlopen("http://127.0.0.1:9222/json", timeout=5))
                   except Exception as e:
-                      print("CHUNKERR", e, flush=True)
-              finally:
-                  try: browser.stop()
+                      print("CDP_ERR", str(e)[:120], flush=True); targets = []
+                  pages = [t for t in targets if t.get("type") == "page"]
+                  print(f"T={(i+1)*5} targets={[(t.get('title'), t.get('url','')[:80]) for t in pages]} files={os.listdir(dl)}", flush=True)
+                  if pages:
+                      ws_url = pages[0]["webSocketDebuggerUrl"]
+                      try:
+                          ws = websocket.create_connection(ws_url, timeout=5, suppress_origin=True)
+                          ws.send(json.dumps({"id": 1, "method": "Network.getAllCookies"}))
+                          r = json.loads(ws.recv())
+                          cookies = r.get("result", {}).get("cookies", [])
+                          ws.close()
+                      except Exception as e:
+                          print("WSERR", str(e)[:120], flush=True)
+                      names = [(c["name"], c["domain"]) for c in cookies]
+                      print("COOKIE_NAMES", names, flush=True)
+                      if pages[0].get("title") != "Just a moment..." and pages[0].get("title"):
+                          break
+                      if any(f.endswith(".apk") for f in os.listdir(dl)):
+                          break
+              # check with curl
+              ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+              for c in cookies:
+                  if c["name"] == "cf_clearance" and "nullsusercontent" in c["domain"]:
+                      pass
+              cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cookies if c["name"] in ("cf_clearance","__cf_bm") and ("nullsusercontent" in c["domain"] or "nullsusercontent" not in c["domain"]))
+              # get UA from chrome log? use exact: query via CDP Runtime evaluate without enable
+              if pages:
+                  try:
+                      ws = websocket.create_connection(pages[0]["webSocketDebuggerUrl"], timeout=5, suppress_origin=True)
+                      ws.send(json.dumps({"id": 2, "method": "Runtime.evaluate", "params": {"expression": "navigator.userAgent"}}))
+                      rr = json.loads(ws.recv())
+                      ua = rr.get("result", {}).get("result", {}).get("value", ua)
+                      print("UA", ua, flush=True)
+                      ws.close()
+                  except Exception as e:
+                      print("UAERR", str(e)[:120], flush=True)
+              cookies2 = [c for c in cookies if "nullsusercontent" in c["domain"] or c["domain"] in (".cloudflare.com",)]
+              cookie_hdr2 = "; ".join(f"{c['name']}={c['value']}" for c in cookies2)
+              url = pages[0]["url"].split("?")[0] if pages else "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+              print("CHECK_URL", url, "COOKIE_HDR_NAMES", [(c["name"], c["domain"]) for c in cookies2], flush=True)
+              r = subprocess.run(["curl","-sS","-m","30","-A",ua,"-H",f"Cookie: {cookie_hdr2}","-H","Range: bytes=0-1023","-D","-","-o","debug/chunk.bin",url], capture_output=True, text=True)
+              print("CURL_OUT", r.stdout[:1200], "ERR", r.stderr[:200], flush=True)
+              if os.path.exists("debug/chunk.bin"):
+                  print("CHUNK_HEAD", open("debug/chunk.bin","rb").read(16), "SIZE", os.path.getsize("debug/chunk.bin"), flush=True)
+              print("DL_FILES", [(f, os.path.getsize(os.path.join(dl, f))) for f in os.listdir(dl)], flush=True)
+          finally:
+              try: p.terminate(); p.wait(timeout=5)
+              except Exception:
+                  try: p.kill()
                   except Exception: pass
-          asyncio.run(main())
+              logf.close()
           PY
+          tail -n 30 debug/chrome.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cf-debug-art
+          path: debug/
+          retention-days: 1
+          if-no-files-found: warn
