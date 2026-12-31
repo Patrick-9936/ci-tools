@@ -33,7 +33,7 @@ jobs:
           import asyncio, subprocess, json
           import nodriver as uc
           async def main():
-              browser = await uc.start(headless=False, browser_args=["--window-size=1366,900"])
+              browser = await uc.start(headless=False, no_sandbox=True, browser_args=["--window-size=1366,900"])
               try:
                   page = await browser.get("https://dnull.xyz/latest_bs")
                   for i in range(12):
