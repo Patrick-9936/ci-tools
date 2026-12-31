@@ -154,13 +154,13 @@ jobs:
                   if el - last_log >= 10:
                       last_log = el
                       print("DL t=%d size=%d files=%s"%(el, total, sizes[:2]), flush=True)
-                  crds = [f for f in files if f.endswith(".crdownload")]
-                  apks = [f for f in files if f.endswith(".apk")]
+                  crds = [f for f, _s in sizes if f.endswith(".crdownload")]
+                  apks = [f for f, _s in sizes if f.endswith(".apk")]
                   if apks and not crds and os.path.getsize(os.path.join(dl, apks[0])) > 1300000000:
                       done = True
                       print("DL_COMPLETE t=%.1f size=%d"%(el, os.path.getsize(os.path.join(dl,apks[0]))), flush=True)
                       break
-                  if time.time() - last_grow > 60:
+                  if time.time() - last_grow > 90:
                       print("DL_STALLED t=%.1f size=%d"%(el, total), flush=True)
                       snap("stall")
                       break
