@@ -116,48 +116,45 @@ jobs:
               clean_url = page.url.split("?")[0]
               final_url = clean_url
 
-              deadline = time.time() + (55 if headless else 100)
+              deadline = time.time() + (95 if headless else 130)
               last_log = 0
-              clicked = False
+              last_click = 0
               while time.time() < deadline:
                   if downloads:
                       log(f"[{tag}] download event fired url={page.url[:120]}")
                       return browser, context, downloads, final_url, True
                   cookies = await context.cookies()
-                  if cf_cleared(cookies):
-                      log(f"[{tag}] cf_clearance for nullsusercontent acquired")
-                      for _ in range(15):
-                          if downloads:
-                              return browser, context, downloads, final_url, True
-                          try:
-                              t = await page.title()
-                          except Exception:
-                              t = ""
-                          if "__cf_chl_rt_tk" not in page.url or "just a moment" not in t.lower():
-                              log(f"[{tag}] challenge settled title={t!r} url={page.url[:120]}")
-                              break
-                          await asyncio.sleep(1)
-                      return browser, context, downloads, final_url, True
                   try:
                       title = await page.title()
                   except Exception:
                       title = ""
+                  tl = title.lower()
+                  challenge_ui = ("just a moment" in tl) or ("attention required" in tl) or ("verifying you are human" in tl) or (not title)
+                  if cf_cleared(cookies) and not challenge_ui:
+                      log(f"[{tag}] PASSED challenge title={title!r} url={page.url[:120]}")
+                      for _ in range(20):
+                          if downloads:
+                              return browser, context, downloads, final_url, True
+                          await asyncio.sleep(1)
+                      return browser, context, downloads, final_url, True
                   if time.time() - last_log >= 8:
                       last_log = time.time()
                       ck = [(c["name"], c.get("domain")) for c in cookies]
-                      frames = [f.url[:90] for f in page.frames if "challenges.cloudflare" in (f.url or "")]
-                      log(f"[{tag}] wait title={title!r} url={page.url[:120]} cookies={ck} cf_frames={frames}")
-                  if not clicked and title and "just a moment" in title.lower():
+                      frames = [f.url[:90] for f in page.frames]
+                      log(f"[{tag}] wait title={title!r} url={page.url[:110]} cookies={ck} frames={frames[:4]}")
+                  if time.time() - last_click >= 6:
+                      last_click = time.time()
                       await human_mouse(page)
-                      clicked = await try_click_turnstile(page)
+                      await try_click_turnstile(page)
                   await asyncio.sleep(2)
 
               try:
                   title = await page.title()
-                  body = (await page.content())[:600].replace("\n", " ")
-                  log(f"[{tag}] NOT CLEARED title={title!r} url={page.url[:180]} body={body!r}")
+                  body = (await page.content())[:800].replace("\n", " ")
+                  frames = [f.url[:120] for f in page.frames]
+                  log(f"[{tag}] NOT PASSED title={title!r} url={page.url[:180]} frames={frames} body={body!r}")
               except Exception as e:
-                  log(f"[{tag}] NOT CLEARED (no body: {e})")
+                  log(f"[{tag}] NOT PASSED (no body: {e})")
               return browser, context, downloads, final_url, False
 
           async def save_via_browser_or_curl(context, page, downloads, final_url, ua, tag):
