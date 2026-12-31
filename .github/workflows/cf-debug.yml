@@ -8,19 +8,47 @@ permissions:
 
 jobs:
   probe:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Curl probe from runner
-        shell: bash
+      - name: Probe public proxies for direct range access to APK tail
         run: |
-          echo "OS=${{ matrix.os }}"
-          echo "IP=$(curl -sS -m 15 https://api.ipify.org || true)"
-          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-          curl -sS -m 25 -A "$UA" -H "Range: bytes=0-1023" -D - -o /dev/null "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk" | head -n 25 || true
-          echo "--- via dnull redirect"
-          curl -sS -m 25 -A "$UA" -H "Range: bytes=0-1023" -D - -o /dev/null -L "https://dnull.xyz/latest_bs" | grep -iE "^HTTP/|^location:|cf-mitigated|content-type|content-range|content-length" | head -n 25 || true
+          set -e
+          curl -sSL -m 30 -o proxies.txt "https://raw.githubusercontent.com/Patrick-9936/nulls-proxy-farm/data/out/proxies.txt" || true
+          wc -l proxies.txt || true
+          python3 - <<'PY'
+          import concurrent.futures, random, subprocess, time
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+          lines = [x.strip() for x in open("proxies.txt") if x.strip()]
+          random.Random(12345).shuffle(lines)
+          print("total", len(lines), flush=True)
+          def check(proxy):
+              cmd = ["curl","-sS","-m","7","--connect-timeout","4","-x",proxy,"-A",UA,
+                     "-H","Range: bytes=0-1023","-o","/dev/null","-w","%{http_code} %{size_download} %{time_total}",URL]
+              try:
+                  r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                  out = r.stdout.strip()
+                  st = out.split()[0] if out else "000"
+                  return proxy, st, out, r.stderr.strip()[:80]
+              except Exception as e:
+                  return proxy, "ERR", str(e)[:80], ""
+          hits = []
+          started = time.time()
+          with concurrent.futures.ThreadPoolExecutor(max_workers=60) as ex:
+              for i, (proxy, st, out, err) in enumerate(ex.map(check, lines)):
+                  if st in ("200","206"):
+                      hits.append((proxy, out))
+                      print("HIT", proxy, out, flush=True)
+                  if i and i % 200 == 0:
+                      print("progress", i, "elapsed", round(time.time()-started,1), "hits", len(hits), flush=True)
+          print("DONE tested", len(lines), "hits", len(hits), flush=True)
+          for h in hits[:30]: print("HITLIST", h, flush=True)
+          open("hits.txt","w").write("\n".join(p for p,_ in hits))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proxy-hits
+          path: hits.txt
+          retention-days: 1
+          if-no-files-found: ignore
