@@ -11,12 +11,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Install xvfb
+      - name: Install xvfb tor
         run: |
           set -e
-          if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb tor
           echo "104.18.16.146 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
-      - name: Scan proxies and test browser through alive ones
+      - name: Test Tor and proxies with raw Chrome
         run: |
           set -e
           mkdir -p debug
@@ -25,32 +26,7 @@ jobs:
           import concurrent.futures, os, random, signal, subprocess, time
           UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
           URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
-          lines = [x.strip() for x in open("proxies.txt") if x.strip()]
-          random.Random(999).shuffle(lines)
-          print("TOTAL", len(lines), flush=True)
-          def check(proxy):
-              cmd = ["curl","-sS","-m","5","--connect-timeout","3","-x",proxy,"-A",UA,
-                     "-H","Range: bytes=0-1023","-o","/dev/null","-w","%{http_code} %{size_download} %{time_total}",URL]
-              try:
-                  r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
-                  out = r.stdout.strip()
-                  return proxy, out
-              except Exception:
-                  return proxy, "000 0 0"
-          alive = []
-          counts = {}
-          with concurrent.futures.ThreadPoolExecutor(max_workers=60) as ex:
-              for proxy, out in ex.map(check, lines):
-                  st = out.split()[0] if out else "000"
-                  counts[st] = counts.get(st, 0) + 1
-                  parts = out.split()
-                  if st == "403" and len(parts) >= 2 and 1000 <= int(float(parts[1])) <= 20000:
-                      alive.append((float(parts[2]) if len(parts)>2 else 9, proxy))
-          alive.sort()
-          print("COUNTS", counts, "ALIVE403", len(alive), flush=True)
-          print("ALIVE_TOP", alive[:25], flush=True)
-          cands = [p for _, p in alive[:16]]
-          def test_proxy(proxy):
+          def chrome_test(proxy, timeout=10):
               tag = str(abs(hash(proxy)) % 100000)
               prof = os.path.abspath(f"prof-{tag}"); dl = os.path.abspath(f"dl-{tag}")
               subprocess.run(["rm","-rf",prof,dl]); os.makedirs(prof + "/Default", exist_ok=True); os.makedirs(dl, exist_ok=True)
@@ -62,10 +38,9 @@ jobs:
               p = subprocess.Popen(args, stdout=logf, stderr=logf, start_new_session=True)
               passed = False
               try:
-                  for i in range(6):
+                  for i in range(timeout // 2):
                       time.sleep(2)
-                      files = os.listdir(dl)
-                      if files:
+                      if os.listdir(dl):
                           passed = True; break
               finally:
                   try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
@@ -74,18 +49,54 @@ jobs:
                   try: os.killpg(os.getpgid(p.pid), signal.SIGKILL)
                   except Exception: pass
                   logf.close()
-              try:
-                  subprocess.run(["rm","-rf",prof,dl], timeout=10)
-              except Exception: pass
+              subprocess.run(["rm","-rf",prof,dl], timeout=10)
               return proxy, passed
-          # batches of 2
+          # Parse proxies and curl check alive non-socks4
+          lines = [x.strip() for x in open("proxies.txt") if x.strip() and not x.startswith("socks4://")]
+          random.Random(777).shuffle(lines)
+          print("CAND_POOL", len(lines), flush=True)
+          def check(proxy):
+              cmd = ["curl","-sS","-m","5","--connect-timeout","3","-x",proxy,"-A",UA,
+                     "-H","Range: bytes=0-1023","-o","/dev/null","-w","%{http_code} %{size_download} %{time_total}",URL]
+              try:
+                  r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+                  return proxy, r.stdout.strip()
+              except Exception:
+                  return proxy, "000 0 0"
+          alive = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=60) as ex:
+              for proxy, out in ex.map(check, lines):
+                  parts = out.split()
+                  if parts and parts[0] == "403" and len(parts) >= 3 and 1000 <= int(float(parts[1])) <= 20000:
+                      alive.append((float(parts[2]), proxy))
+          alive.sort()
+          print("ALIVE_NON_SOCKS4", len(alive), alive[:20], flush=True)
+          cands = [p for _, p in alive[:14]]
+          found = []
           for i in range(0, len(cands), 2):
-              batch = cands[i:i+2]
               with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-                  res = list(ex.map(test_proxy, batch))
-              print("BROWSER_BATCH", i, res, flush=True)
-              if any(ok for _, ok in res):
-                  print("FOUND_WORKING", [p for p, ok in res if ok], flush=True)
-                  break
+                  res = list(ex.map(lambda p: chrome_test(p, 10), cands[i:i+2]))
+              print("BATCH", i, res, flush=True)
+              for p, ok in res:
+                  if ok: found.append(p)
+              if found: break
+          print("PROXY_FOUND", found, flush=True)
+          # TOR test
+          print("=== TOR TEST", flush=True)
+          open("debug/tor.log","w").close()
+          tor = subprocess.Popen(["tor","--Socks5Proxy","127.0.0.1:9050"], stdout=open("debug/tor.log","w"), stderr=subprocess.STDOUT)
+          try:
+              time.sleep(20)
+              res = chrome_test("socks5://127.0.0.1:9050", 30)
+              print("TOR_RESULT", res, flush=True)
+          finally:
+              tor.terminate()
           print("DONE", flush=True)
           PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw-debug
+          path: debug/
+          retention-days: 1
+          if-no-files-found: warn
