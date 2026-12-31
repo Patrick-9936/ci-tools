@@ -1,0 +1,101 @@
+name: inspect apk
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download APK via real Chrome (passes CF challenge)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $chrome = @("C:\Program Files\Google\Chrome\Application\chrome.exe","C:\Program Files (x86)\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $chrome) { throw "Chrome not found" }
+          $prof = Join-Path $env:RUNNER_TEMP "prof"
+          $dl = Join-Path $env:RUNNER_TEMP "dl"
+          Remove-Item -Recurse -Force $prof,$dl -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "$prof\Default",$dl | Out-Null
+          $dlJson = $dl.Replace('\','\\')
+          $prefs = '{"download":{"default_directory":"' + $dlJson + '","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":false,"enhanced":false},"profile":{"exit_type":"Normal","exited_cleanly":true}}'
+          Set-Content -Path "$prof\Default\Preferences" -Value $prefs -Encoding UTF8
+          $args = @("--user-data-dir=$prof","--no-first-run","--no-default-browser-check","--window-size=1366,768","--lang=en-US","--safebrowsing-disable-download-protection","--safebrowsing-disable-auto-update","--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble","https://dnull.xyz/latest_bs")
+          $p = Start-Process -FilePath $chrome -ArgumentList $args -PassThru
+          $apk = $null
+          for ($i=0; $i -lt 120; $i++) {
+            Start-Sleep -Seconds 3
+            $files = Get-ChildItem $dl -ErrorAction SilentlyContinue
+            $crd = $files | Where-Object { $_.Name -like "*.crdownload" }
+            $done = $files | Where-Object { ($_.Name -like "*.apk") -and ($_.Length -gt 1300000000) }
+            if ($done -and -not $crd) { $apk = $done | Select-Object -First 1; break }
+          }
+          Stop-Process -Name chrome -Force -ErrorAction SilentlyContinue
+          if (-not $apk) { Write-Output "FAILED: no apk"; exit 1 }
+          Write-Output "download file=$($apk.Name) bytes=$((Get-Item $apk.FullName).Length)"
+          Write-Output "APK_PATH=$($apk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Inspect APK metadata, libs, assets, dex strings
+        shell: bash
+        run: |
+          set -e
+          python3 - "$APK_PATH" <<'PY'
+          import sys, zipfile, hashlib, re, json, struct
+          apk = sys.argv[1]
+          z = zipfile.ZipFile(apk)
+          names = z.namelist()
+          print("entries", len(names))
+          # all native libs
+          for n in sorted(names):
+              if n.startswith("lib/") and n.endswith(".so"):
+                  b = z.read(n)
+                  print("SO", n, len(b), hashlib.sha256(b).hexdigest())
+          # assets summary
+          assets = [n for n in names if n.startswith("assets/") and not n.endswith("/")]
+          print("assets_count", len(assets))
+          top = {}
+          for n in assets:
+              p = n.split("/")
+              k = "/".join(p[:2]) if len(p) > 2 else n
+              top[k] = top.get(k, 0) + 1
+          print("assets_top", json.dumps(sorted(top.items())))
+          interesting = [n for n in assets if re.search(r"fingerprint|config|login|script|wildcat|integrity|safety|version|license|licen|client", n, re.I)]
+          print("assets_interesting", json.dumps(interesting[:200]))
+          for n in interesting:
+              if n.endswith(".json") and z.getinfo(n).file_size < 200000:
+                  b = z.read(n)
+                  print("ASSET_JSON", n, len(b), hashlib.sha256(b).hexdigest(), b[:500].decode("utf-8", "replace"))
+          # manifest info
+          if "AndroidManifest.xml" in names:
+              b = z.read("AndroidManifest.xml")
+              print("MANIFEST", len(b), hashlib.sha256(b).hexdigest())
+              for pat in [b"70.877", b"versionName", b"versionCode", b"daniillnull"]:
+                  print("MANIFEST_HAS", pat, pat in b)
+          # dex files + strings
+          dexes = [n for n in names if re.match(r"classes\d*\.dex$", n)]
+          for n in sorted(dexes):
+              b = z.read(n)
+              print("DEX", n, len(b), hashlib.sha256(b).hexdigest())
+              pats = [b"setDeviceVerificationResult", b"testDeviceIntegrity", b"getAppAttestationResposeToken", b"PromonTitan", b"Integrity", b"integrity", b"safetynet", b"SafetyNet", b"com/google/android/play", b"attest", b"setLicense", b"clientData", b"serverPublicKey", b"allowUnsignedMods", b"acceptLanguage", b"NullsLicense", b"wildcat"]
+              for p in pats:
+                  c = b.count(p)
+                  if c: print("DEX_HAS", n, p.decode(), c)
+              # print printable runs around integrity/attestation key strings
+              for p in [b"setDeviceVerificationResult", b"testDeviceIntegrity", b"getAppAttestationResposeToken", b"com/google/android/play"]:
+                  idx = b.find(p)
+                  if idx >= 0:
+                      s = b[max(0, idx-300):idx+500]
+                      runs = re.findall(rb"[ -~]{4,}", s)
+                      print("DEX_CTX", n, p.decode(), [r.decode("ascii","replace")[:300] for r in runs[:30]])
+          # raw resources maybe assets has fingerprint
+          print("DONE")
+          PY
