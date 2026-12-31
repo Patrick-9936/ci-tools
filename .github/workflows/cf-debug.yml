@@ -11,31 +11,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Test usque WARP HTTP/2 proxy
+      - name: Test usque WARP proxy
         run: |
           set -e
           mkdir -p wp && cd wp
           curl -sSL -m 60 -o usque.zip "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip"
           unzip -o -q usque.zip
           chmod +x usque
-          ./usque --help | head -20
-          ./usque register -n runner 2>&1 | tail -20
-          (./usque l4-socks -b 127.0.0.1 -p 1080 --http2 > usque.log 2>&1 &)
-          (./usque socks -b 127.0.0.1 -p 1081 > usque2.log 2>&1 &)
-          sleep 6
-          echo "== logs"; tail -n 20 usque.log; tail -n 10 usque2.log
-          echo "== trace http2 socks"
+          printf 'y\n' | ./usque register -n runner 2>&1 | tail -20
+          (./usque socks -b 127.0.0.1 -p 1080 > usque.log 2>&1 &)
+          (./usque l4-socks -b 127.0.0.1 -p 1081 > usque2.log 2>&1 &)
+          sleep 8
+          echo "== log socks"; tail -n 25 usque.log
+          echo "== log l4"; tail -n 15 usque2.log
+          echo "== trace socks"
           curl -sS -m 25 -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace | head -15 || true
-          echo "== trace quic socks"
+          echo "== trace l4socks"
           curl -sS -m 25 -x socks5h://127.0.0.1:1081 https://www.cloudflare.com/cdn-cgi/trace | head -15 || true
           UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
           URL="https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
-          echo "== apk range via http2 socks"
+          echo "== apk range via socks"
           curl -sS -m 40 -x socks5h://127.0.0.1:1080 -A "$UA" -H "Range: bytes=0-1023" -D - -o chunk.bin "$URL" | head -n 25 || true
           echo "size=$(stat -c %s chunk.bin 2>/dev/null || echo 0)"
-          head -c 16 chunk.bin 2>/dev/null | od -An -tx1 || true
-          echo "== apk range via quic socks"
+          echo "== apk range via l4socks"
           curl -sS -m 40 -x socks5h://127.0.0.1:1081 -A "$UA" -H "Range: bytes=0-1023" -D - -o chunk2.bin "$URL" | head -n 25 || true
           echo "size2=$(stat -c %s chunk2.bin 2>/dev/null || echo 0)"
-          echo "== dnull via http2"
+          echo "== dnull"
           curl -sS -m 30 -x socks5h://127.0.0.1:1080 -A "$UA" -I https://dnull.xyz/latest_bs | head -15 || true
