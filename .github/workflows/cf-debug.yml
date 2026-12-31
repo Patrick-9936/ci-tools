@@ -1,0 +1,97 @@
+name: cf debug
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install patchright + chrome deps + xvfb
+        run: |
+          set -e
+          python3 -m pip install --quiet --disable-pip-version-check patchright
+          python3 -m playwright install --with-deps chromium >/dev/null 2>&1 || true
+          if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
+          (google-chrome --version || true)
+      - name: Debug CF page
+        run: |
+          set -e
+          mkdir -p debug
+          xvfb-run -a python3 - <<'PY'
+          import asyncio, os, tempfile
+          from patchright.async_api import async_playwright
+          async def main():
+              async with async_playwright() as p:
+                  prof = tempfile.mkdtemp(prefix="prof-")
+                  ctx = await p.chromium.launch_persistent_context(
+                      user_data_dir=prof, channel="chrome", headless=False,
+                      viewport={"width":1366,"height":900}, locale="en-US",
+                      timezone_id="Europe/London", accept_downloads=True,
+                      args=["--no-sandbox","--disable-dev-shm-usage","--window-size=1366,900"],
+                  )
+                  page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                  await page.goto("https://dnull.xyz/latest_bs", wait_until="domcontentloaded", timeout=90000)
+                  print("url", page.url[:200], flush=True)
+                  await page.wait_for_timeout(12000)
+                  print("title", await page.title(), flush=True)
+                  await page.screenshot(path="debug/shot1.png")
+                  info = await page.evaluate("""() => {
+                    const out = {};
+                    out.iframes = [...document.querySelectorAll('iframe')].map(f => ({
+                      src: (f.src||'').slice(0,200), id: f.id, name: f.name,
+                      rect: f.getBoundingClientRect().toJSON(), html: f.outerHTML.slice(0,500)
+                    }));
+                    out.all = [...document.querySelectorAll('*')].filter(e => e.shadowRoot).map(e => ({tag:e.tagName, id:e.id, html: e.shadowRoot.innerHTML.slice(0,1000)}));
+                    out.visibleText = document.body ? document.body.innerText.slice(0,1000) : '';
+                    out.html = document.documentElement.outerHTML.slice(0,3000);
+                    return out;
+                  }""")
+                  import json
+                  print("INFO", json.dumps(info)[:12000], flush=True)
+                  frames_info = []
+                  for fr in page.frames:
+                      try:
+                          b = await fr.frame_element()
+                          bb = await b.bounding_box()
+                          txt = await fr.locator("body").inner_text(timeout=1000)
+                          html = await fr.locator("body").evaluate("e => e.outerHTML.slice(0,1500)")
+                      except Exception as e:
+                          bb, txt, html = None, "", str(e)[:150]
+                      frames_info.append({"url": fr.url[:200], "bbox": bb, "text": txt[:300], "html": html[:1500]})
+                  print("FRAMES", json.dumps(frames_info)[:12000], flush=True)
+                  # try click any turnstile checkbox area if iframe exists
+                  for fr in page.frames:
+                      if "challenges.cloudflare.com" in (fr.url or ""):
+                          try:
+                              fe = await fr.frame_element()
+                              bb = await fe.bounding_box()
+                              print("CF_FRAME_BBOX", bb, flush=True)
+                              if bb and bb["width"] > 20:
+                                  await page.mouse.move(bb["x"]+20, bb["y"]+bb["height"]/2, steps=10)
+                                  await page.wait_for_timeout(300)
+                                  await page.mouse.click(bb["x"]+30, bb["y"]+bb["height"]/2)
+                                  print("clicked", flush=True)
+                          except Exception as e:
+                              print("click err", str(e)[:200], flush=True)
+                  await page.wait_for_timeout(10000)
+                  await page.screenshot(path="debug/shot2.png")
+                  print("after title", await page.title(), "url", page.url[:200], flush=True)
+                  await ctx.close()
+          asyncio.run(main())
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cf-debug-art
+          path: debug/
+          retention-days: 1
+          if-no-files-found: warn
