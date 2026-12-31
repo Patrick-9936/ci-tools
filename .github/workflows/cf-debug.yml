@@ -9,66 +9,66 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install xvfb
+      - name: Install Camoufox + xvfb
         run: |
           set -e
+          python3 -m pip install --quiet --disable-pip-version-check "camoufox[geoip]"
+          python3 -m camoufox fetch
           if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
           echo "104.18.16.146 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
-      - name: Raw chrome without any debugging port
+      - name: Test Camoufox on CF challenge
         run: |
           set -e
-          mkdir -p wp debug
-          cd wp
-          curl -sSL -m 60 -o usque.zip "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip"
-          unzip -o -q usque.zip
-          chmod +x usque
-          printf 'y\n' | ./usque register -n runner >/dev/null 2>&1
-          (./usque l4-socks -b 127.0.0.1 -p 1081 > usque-l4.log 2>&1 &)
-          sleep 5
-          cd ..
-          for mode in direct warp; do
-            echo "===== MODE $mode"
-            rm -rf prof dl debug/chrome.log; mkdir -p prof/Default dl
-            cat > prof/Default/Preferences <<'JSON'
-          {"download":{"default_directory":"REPL_DL","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}
-          JSON
-            sed -i "s#REPL_DL#$PWD/dl#" prof/Default/Preferences
-            if [ "$mode" = warp ]; then PX="--proxy-server=socks5://127.0.0.1:1081"; else PX=""; fi
-            xvfb-run -a python3 - "$mode" "$PX" <<'PY'
-          import glob, os, signal, subprocess, sys, time
-          mode, px = sys.argv[1], sys.argv[2]
-          args = ["google-chrome", f"--user-data-dir={os.path.abspath('prof')}",
-                  "--no-first-run", "--no-default-browser-check", "--window-size=1366,900"]
-          if px: args.append(px)
-          args.append("https://dnull.xyz/latest_bs")
-          logf = open("debug/chrome.log", "w")
-          p = subprocess.Popen(args, stdout=logf, stderr=logf, start_new_session=True)
-          print("started", mode, p.pid, flush=True)
-          try:
-              for i in range(8):
-                  time.sleep(4)
-                  files = [(f, os.path.getsize(os.path.join("dl", f))) for f in os.listdir("dl")]
-                  print(f"T={(i+1)*4} dl={files}", flush=True)
-                  if files: break
-          finally:
-              try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-              except Exception: pass
-              time.sleep(1)
-              try: os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-              except Exception: pass
-              logf.close()
-          # inspect cookies sqlite if exists
-          for c in glob.glob("prof/**/Cookies", recursive=True):
-              print("COOKIES_DB", c, os.path.getsize(c), flush=True)
+          mkdir -p debug
+          xvfb-run -a python3 - <<'PY'
+          import asyncio, subprocess
+          from camoufox.async_api import AsyncCamoufox
+          async def main():
+              async with AsyncCamoufox(headless=False, humanize=True, locale="en-US") as browser:
+                  page = await browser.new_page()
+                  downloads = []
+                  page.on("download", lambda d: downloads.append(d))
+                  try:
+                      await page.goto("https://dnull.xyz/latest_bs", wait_until="domcontentloaded", timeout=90000)
+                  except Exception as e:
+                      print("GOTO_NOTE", str(e)[:200], flush=True)
+                  passed = False
+                  for i in range(10):
+                      try:
+                          title = await page.title()
+                          txt = await page.locator("body").inner_text(timeout=1000)
+                      except Exception as e:
+                          title, txt = "ERR", str(e)[:100]
+                      print(f"T={(i+1)*3} title={title!r} url={page.url[:110]} downloads={len(downloads)} txt={txt[:120]!r}", flush=True)
+                      if title and "just a moment" not in title.lower():
+                          passed = True; break
+                      if downloads:
+                          passed = True; break
+                      await page.wait_for_timeout(3000)
+                  cookies = await page.context.cookies()
+                  print("PASSED", passed, "COOKIES", [(c["name"], c["domain"]) for c in cookies], flush=True)
+                  # try curl range directly with cookies
+                  ck = [c for c in cookies if "nullsusercontent" in c["domain"] or "cloudflare" in c["domain"]]
+                  ck_hdr = "; ".join(f"{c['name']}={c['value']}" for c in ck)
+                  ua = await page.evaluate("navigator.userAgent")
+                  print("UA", ua, flush=True)
+                  url = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+                  r = subprocess.run(["curl","-sS","-m","30","-A",ua,"-H",f"Cookie: {ck_hdr}","-H","Range: bytes=0-1023","-D","-","-o","debug/chunk.bin",url], capture_output=True, text=True)
+                  print("CURL_OUT", r.stdout[:1200].replace("\r",""), "ERR", r.stderr[:150], flush=True)
+                  if downloads:
+                      d = downloads[-1]
+                      print("DL", d.suggested_filename, flush=True)
+                  try:
+                      await page.screenshot(path="debug/camoufox.png")
+                  except Exception: pass
+          asyncio.run(main())
           PY
-          done
-          echo "== usque log"; tail -n 5 wp/usque-l4.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
