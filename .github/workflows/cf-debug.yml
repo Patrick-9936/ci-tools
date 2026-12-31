@@ -15,68 +15,54 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install patchright + chrome deps + xvfb
+      - name: Install nodriver + chrome deps + xvfb
         run: |
           set -e
-          python3 -m pip install --quiet --disable-pip-version-check patchright
+          python3 -m pip install --quiet --disable-pip-version-check nodriver
           if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
-      - name: Map brunhild to exact IPv4 equivalent
+          google-chrome --version || true
+      - name: Map brunhild to IPv4
         run: |
           echo "104.18.16.146 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
           getent ahostsv4 brunhild.challenges.cloudflare.com || true
-          curl -sS -m 15 --resolve brunhild.challenges.cloudflare.com:443:104.18.16.146 https://brunhild.challenges.cloudflare.com/cdn-cgi/trace | head -12 || true
-      - name: Debug CF (no sandbox flags)
+      - name: Debug CF with nodriver
         run: |
           set -e
           mkdir -p debug
           xvfb-run -a python3 - <<'PY'
-          import asyncio, tempfile
-          from patchright.async_api import async_playwright
+          import asyncio, subprocess, json
+          import nodriver as uc
           async def main():
-              async with async_playwright() as p:
-                  prof = tempfile.mkdtemp(prefix="prof-")
-                  ctx = await p.chromium.launch_persistent_context(
-                      user_data_dir=prof, channel="chrome", headless=False,
-                      viewport={"width":1366,"height":900}, locale="en-US",
-                      timezone_id="Europe/London", accept_downloads=True,
-                      args=["--window-size=1366,900"],
-                  )
-                  page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-                  page.on("console", lambda m: print("CONSOLE", m.type, m.text[:250], flush=True))
-                  page.on("requestfailed", lambda r: print("REQFAIL", r.url[:140], r.failure, flush=True))
-                  async def on_resp(r):
-                      if "challenge" in r.url or "cdn-cgi" in r.url or "nullsusercontent" in r.url:
-                          print("RESP", r.status, r.url[:120], flush=True)
-                          if r.status == 401:
-                              try:
-                                  b = await r.body()
-                                  print("BODY401", b[:300], flush=True)
-                              except Exception as e:
-                                  print("BODYERR", str(e)[:100], flush=True)
-                  page.on("response", lambda r: asyncio.ensure_future(on_resp(r)))
-                  downloads = []
-                  page.on("download", lambda d: downloads.append(d))
-                  await page.goto("https://dnull.xyz/latest_bs", wait_until="domcontentloaded", timeout=90000)
-                  for i in range(8):
-                      await page.wait_for_timeout(5000)
-                      print(f"T={i*5+5} title={await page.title()!r} url={page.url[:120]} downloads={len(downloads)} wd={await page.evaluate('navigator.webdriver')}", flush=True)
-                      if downloads:
-                          d=downloads[-1]; print("DL", d.suggested_filename, flush=True); break
+              browser = await uc.start(headless=False, browser_args=["--window-size=1366,900"])
+              try:
+                  page = await browser.get("https://dnull.xyz/latest_bs")
+                  for i in range(12):
+                      await page.sleep(3)
                       try:
-                          txt = await page.locator("body").inner_text(timeout=1000)
-                          print("TXT", txt[:200].replace("\n"," | "), flush=True)
+                          title = await page.evaluate("document.title")
+                          url = page.url
+                          txt = await page.evaluate("document.body ? document.body.innerText.slice(0,180) : ''")
                       except Exception as e:
-                          print("TXTERR", str(e)[:100], flush=True)
-                  await page.screenshot(path="debug/shot6.png")
-                  cookies = await ctx.cookies()
-                  print("COOKIES", [(c["name"], c["domain"], c["value"][:20]) for c in cookies], flush=True)
-                  await ctx.close()
+                          title, url, txt = f"ERR {str(e)[:80]}", "", ""
+                      print(f"T={i*3+3} title={title!r} url={url[:140]} txt={txt[:140]!r}", flush=True)
+                      if title and "just a moment" not in title.lower():
+                          break
+                  cookies = await browser.cookies.get_all()
+                  ck = [(c.name, c.domain, (c.value or "")[:20]) for c in cookies]
+                  print("COOKIES", ck, flush=True)
+                  ua = await page.evaluate("navigator.userAgent")
+                  print("UA", ua, flush=True)
+                  final = url.split("?")[0] if url.startswith("http") else "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+                  cookie_hdr = "; ".join(f"{c.name}={c.value}" for c in cookies if "nullsusercontent" in (c.domain or "") or "cloudflare" in (c.domain or ""))
+                  print("FINAL", final, "COOKIE_NAMES", [c.name for c in cookies], flush=True)
+                  r = subprocess.run(["curl","-sS","-m","30","-A",ua,"-H",f"Cookie: {cookie_hdr}","-H","Range: bytes=0-1023","-D","-","-o","/tmp/chunk.bin",final], capture_output=True, text=True)
+                  print("CURL_HEADERS", r.stdout[:1500], "ERR", r.stderr[:200], flush=True)
+                  try:
+                      print("CHUNK", open("/tmp/chunk.bin","rb").read(16), flush=True)
+                  except Exception as e:
+                      print("CHUNKERR", e, flush=True)
+              finally:
+                  try: browser.stop()
+                  except Exception: pass
           asyncio.run(main())
           PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: cf-debug-art
-          path: debug/
-          retention-days: 1
-          if-no-files-found: warn
