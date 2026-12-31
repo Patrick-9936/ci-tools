@@ -16,82 +16,174 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Download APK via real Chrome (passes CF challenge)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $chrome = @("C:\Program Files\Google\Chrome\Application\chrome.exe","C:\Program Files (x86)\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $chrome) { throw "Chrome not found" }
-          New-Item -ItemType Directory -Force -Path out | Out-Null
-          $prof = Join-Path $env:RUNNER_TEMP "prof"
-          $dl = Join-Path $env:RUNNER_TEMP "dl"
-          Remove-Item -Recurse -Force $prof,$dl -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force -Path "$prof\Default",$dl | Out-Null
-          $dlJson = $dl.Replace('\','\\')
-          $prefs = '{"download":{"default_directory":"' + $dlJson + '","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":false,"enhanced":false},"profile":{"exit_type":"Normal","exited_cleanly":true}}'
-          Set-Content -Path "$prof\Default\Preferences" -Value $prefs -Encoding UTF8
-          $args = @("--user-data-dir=$prof","--no-first-run","--no-default-browser-check","--window-size=1366,768","--lang=en-US","--safebrowsing-disable-download-protection","--safebrowsing-disable-auto-update","--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble","https://dnull.xyz/latest_bs")
-          $p = Start-Process -FilePath $chrome -ArgumentList $args -PassThru
-          Write-Output "chrome pid=$($p.Id)"
-          $apk = $null
-          for ($i=0; $i -lt 120; $i++) {
-            Start-Sleep -Seconds 3
-            $files = Get-ChildItem $dl -ErrorAction SilentlyContinue
-            $crd = $files | Where-Object { $_.Name -like "*.crdownload" }
-            $done = $files | Where-Object { ($_.Name -like "*.apk") -and ($_.Length -gt 1300000000) }
-            if ($done -and -not $crd) { $apk = $done | Select-Object -First 1; break }
-            if ($i % 5 -eq 0) {
-              Write-Output "wait t=$((($i+1)*3)) files=[$(($files | ForEach-Object { "$($_.Name):$($_.Length)" }) -join ',')]"
-            }
-          }
-          if (-not $apk) {
-            $files = Get-ChildItem $dl -ErrorAction SilentlyContinue
-            Write-Output "final files=[$(($files | ForEach-Object { "$($_.Name):$($_.Length)" }) -join ',')]"
-            $done = $files | Where-Object { $_.Length -gt 1300000000 -and $_.Name -notlike "*.crdownload" } | Select-Object -First 1
-            if ($done) { $apk = $done }
-          }
-          Stop-Process -Name chrome -Force -ErrorAction SilentlyContinue
-          if (-not $apk) { Write-Output "FAILED: no apk"; exit 1 }
-          $len = (Get-Item $apk.FullName).Length
-          $fs = [System.IO.File]::OpenRead($apk.FullName)
-          $b = New-Object byte[] 4
-          [void]$fs.Read($b,0,4)
-          $fs.Close()
-          $head = [System.Text.Encoding]::ASCII.GetString($b[0..1])
-          Write-Output "download file=$($apk.Name) bytes=$len head=$head"
-          if ($len -lt 1300000000 -or $head -ne "PK") { Write-Output "FAILED: bad apk"; exit 1 }
-          Write-Output "APK_PATH=$($apk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Diag apk info
+      - name: Download APK via real Chrome (socks5 rotation, passes CF challenge)
         shell: bash
         run: |
-          python3 - "$APK_PATH" <<PY
-          import sys, zipfile, hashlib
-          z=zipfile.ZipFile(sys.argv[1]); names=z.namelist()
-          print("ENTRIES", len(names))
-          for n in names:
-              if "fingerprint" in n.lower(): print("FPNAME", n)
-          for n in ["assets/fingerprint.json", "fingerprint.json"]:
-              try: print("FP", n, z.read(n)[:600])
-              except Exception as e: pass
-          try:
-              d=z.read("lib/arm64-v8a/libg.so"); print("LIBG", hashlib.sha256(d).hexdigest(), len(d))
-          except Exception as e: print("LIBG ERR", e)
+          set -e
+          mkdir -p out
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, sys, tempfile, time
+
+          CHROME = next((p for p in [
+              r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+              r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+          ] if os.path.exists(p)), None)
+          if not CHROME:
+              raise RuntimeError("Chrome not found")
+
+          # socks5 proxies verified live from worker (403 = Cloudflare reached)
+          PROXIES = [
+              "socks5://101.36.104.46:10808",
+              "socks5://183.106.215.208:1080",
+              "socks5://57.128.231.218:1008",
+              "socks5://113.160.188.21:1080",
+              "socks5://157.90.113.23:9052",
+              "socks5://102.220.91.62:1081",
+              "socks5://37.18.73.60:5566",
+              "socks5://41.72.197.222:1080",
+              "socks5://82.180.146.251:10800",
+              "socks5://113.176.118.150:1080",
+              "socks5://101.36.104.239:10808",
+              "socks5://57.128.231.218:1006",
+              "socks5://72.201.182.119:1080",
+              "socks5://190.218.74.74:1080",
+          ]
+          env_proxies = [p.strip() for p in os.environ.get("PROXIES", "").split(",") if p.strip()]
+          if env_proxies:
+              PROXIES = env_proxies + [p for p in PROXIES if p not in env_proxies]
+
+          APK_URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+          START_URL = "https://dnull.xyz/latest_bs"
+          MIN_APK = 1300000000
+          GLOBAL_BUDGET = 2160      # 36 min for all proxy attempts (job timeout 45)
+          NO_START_LIMIT = 360      # max wait for CF pass + download start
+          TOTAL_ATTEMPT_CAP = 660   # CF + 1.36GB download cap per attempt
+          STALL_LIMIT = 75          # abort attempt if downloaded size frozen
+
+          def log(*a):
+              print(*a, flush=True)
+
+          def precheck(proxy):
+              try:
+                  r = subprocess.run(
+                      ["curl", "-s", "-x", proxy, "--max-time", "8", "--connect-timeout", "6",
+                       "-r", "0-31", APK_URL, "-o", os.devnull, "-w", "%{http_code}"],
+                      capture_output=True, text=True, timeout=12)
+                  return (r.stdout or "").strip()
+              except Exception:
+                  return "000"
+
+          def kill_tree(pid):
+              try:
+                  subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=15)
+              except Exception:
+                  pass
+
+          def try_proxy(proxy, t0):
+              log("=== TRY %s elapsed=%.0fs" % (proxy, time.time() - t0))
+              pre = precheck(proxy)
+              log("precheck %s -> %s" % (proxy, pre))
+              if pre != "403":
+                  return None
+              base = tempfile.mkdtemp(prefix="pdl-")
+              prof = os.path.join(base, "prof")
+              dl = os.path.join(base, "dl")
+              os.makedirs(os.path.join(prof, "Default"), exist_ok=True)
+              os.makedirs(dl, exist_ok=True)
+              prefs = {"download": {"default_directory": dl, "prompt_for_download": False, "directory_upgrade": True},
+                       "safebrowsing": {"enabled": False, "enhanced": False},
+                       "profile": {"exit_type": "Normal", "exited_cleanly": True}}
+              open(os.path.join(prof, "Default", "Preferences"), "w", encoding="utf-8").write(json.dumps(prefs))
+              args = [CHROME, "--user-data-dir=" + prof, "--proxy-server=" + proxy,
+                      "--no-first-run", "--no-default-browser-check", "--window-size=1366,768", "--lang=en-US",
+                      "--safebrowsing-disable-download-protection", "--safebrowsing-disable-auto-update",
+                      "--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble", START_URL]
+              p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+              log("chrome pid=%d" % p.pid)
+              apk = None
+              started = False
+              last_size = -1
+              last_grow = 0.0
+              last_log = -999
+              ts = time.time()
+              try:
+                  while True:
+                      time.sleep(4)
+                      now = time.time()
+                      el = now - ts
+                      if now - t0 > GLOBAL_BUDGET:
+                          log("global budget exhausted")
+                          break
+                      files = []
+                      for f in os.listdir(dl):
+                          try:
+                              files.append((f, os.path.getsize(os.path.join(dl, f))))
+                          except OSError:
+                              pass
+                      apks = [(f, s) for f, s in files if f.endswith(".apk")]
+                      crds = [(f, s) for f, s in files if f.endswith(".crdownload")]
+                      total = sum(s for _, s in apks + crds)
+                      if files and not started:
+                          started = True
+                          last_size = total
+                          last_grow = now
+                          log("DL_START t=%.0f files=%s" % (el, files[:2]))
+                      if started:
+                          if total != last_size:
+                              last_size = total
+                              last_grow = now
+                          if el - last_log >= 20:
+                              last_log = el
+                              log("DL t=%.0f size=%d" % (el, total))
+                          if apks and not crds:
+                              if apks[0][1] >= MIN_APK:
+                                  apk = os.path.join(dl, apks[0][0])
+                              log("DL_END t=%.0f files=%s" % (el, apks[:1]))
+                              break
+                          if now - last_grow > STALL_LIMIT:
+                              log("STALLED at %d bytes, abort attempt" % total)
+                              break
+                      else:
+                          if el > NO_START_LIMIT:
+                              log("NO_START within %.0fs (CF/timeout), abort attempt" % NO_START_LIMIT)
+                              break
+                      if el > TOTAL_ATTEMPT_CAP:
+                          log("attempt cap %.0fs reached" % TOTAL_ATTEMPT_CAP)
+                          break
+              finally:
+                  kill_tree(p.pid)
+                  if not apk:
+                      shutil.rmtree(base, ignore_errors=True)
+              if not apk:
+                  return None
+              size = os.path.getsize(apk)
+              with open(apk, "rb") as f:
+                  head = f.read(2)
+              log("download file=%s bytes=%d head=%r" % (os.path.basename(apk), size, head))
+              if size < MIN_APK or head != b"PK":
+                  log("FAILED: bad apk")
+                  shutil.rmtree(base, ignore_errors=True)
+                  return None
+              return apk
+
+          t0 = time.time()
+          apk = None
+          for proxy in PROXIES:
+              if time.time() - t0 > GLOBAL_BUDGET - 60:
+                  log("not enough budget for another attempt")
+                  break
+              apk = try_proxy(proxy, t0)
+              if apk:
+                  log("SUCCESS proxy=%s total=%.0fs" % (proxy, time.time() - t0))
+                  break
+          if not apk:
+              log("FAILED: all proxy attempts exhausted")
+              sys.exit(1)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write("APK_PATH=%s\n" % apk)
+          log("APK_PATH=" + apk)
           PY
-          python3 - "$APK_PATH" <<PY3
-          import sys, struct
-          f=open(sys.argv[1],"rb")
-          f.seek(0,2); size=f.tell(); f.seek(size-65536); tail=f.read()
-          i=tail.rfind(b"PK\x05\x06"); cd=struct.unpack("<I", tail[i+16:i+20])[0]
-          f.seek(cd-24); tr=f.read(24); sb=struct.unpack("<Q", tr[:8])[0]
-          off=cd-sb; end=cd-24
-          while off+12<=end:
-              f.seek(off); h=f.read(12); plen=struct.unpack("<Q", h[:8])[0]; pid=struct.unpack("<I", h[8:12])[0]
-              print("PAIR", hex(pid), plen)
-              if pid==0x544e3713:
-                  f.seek(off+12); b=f.read(24); print("LICHEAD", b.hex())
-              off+=8+plen
-          PY3
 
       - name: Extract licence block 0x544e3713
         shell: bash
