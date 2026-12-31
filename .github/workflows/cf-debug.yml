@@ -7,114 +7,77 @@ permissions:
   contents: read
 
 jobs:
-  rawchrome:
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Install xvfb xdotool
         run: |
           set -e
           sudo apt-get update -qq
           sudo apt-get install -y -qq xvfb xdotool imagemagick
-          echo "104.18.16.146 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
-      - name: Raw Chrome with proper screen and human mouse
+      - name: Test via usque WARP without hosts override
         run: |
           set -e
-          mkdir -p debug
-          for site in tempweb nowsecure; do
-            echo "===== SITE $site"
-            rm -rf prof dl; mkdir -p prof/Default dl
-            cat > prof/Default/Preferences <<'JSON'
-          {"download":{"default_directory":"REPL_DL","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}
-          JSON
-            sed -i "s#REPL_DL#$PWD/dl#" prof/Default/Preferences
-            if [ "$site" = tempweb ]; then URL="https://dnull.xyz/latest_bs"; else URL="https://nowsecure.nl/"; fi
-            xvfb-run -a -s "-screen 0 1920x1080x24" bash -c '
-          URL="$1"
-          google-chrome --user-data-dir="'$PWD'/prof" --no-first-run --no-default-browser-check \
-            --window-size=1366,768 --window-position=40,40 --lang=en-US "$URL" >debug/chrome-'$site'.log 2>&1 &
-          CPID=$!
-          for i in $(seq 1 8); do
-            sleep 3
-            xdotool mousemove 500 400 sleep 0.2 mousemove 620 460 sleep 0.2 mousemove 700 500 2>/dev/null || true
-            WT=$(xdotool search --name "Google Chrome" getwindowname %@ 2>/dev/null | tr "\n" "|" || true)
-            FILES=$(ls -la dl 2>/dev/null | tail -n +2 | tr "\n" " " || true)
-            echo "T=$((i*3)) titles=$WT files=$FILES"
-            if ls dl/*.apk dl/*.crdownload >/dev/null 2>&1; then echo "DOWNLOAD_STARTED"; break; fi
-            case "$WT" in *"Just a moment"*|*"Performing security"*|*"Verifying you are human"*) ;; *) [ -n "$WT" ] && break ;; esac
-          done
-          import -window root debug/'$site'.png 2>/dev/null || true
-          kill $CPID 2>/dev/null || true; sleep 1; pkill -f "user-data-dir=" 2>/dev/null || true
-          ' _ "$URL"
-          ls -la dl || true
-          done
+          mkdir -p wp debug
+          cd wp
+          curl -sSL -m 60 -o usque.zip "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip"
+          unzip -o -q usque.zip
+          chmod +x usque
+          printf 'y\n' | ./usque register -n runner >/dev/null 2>&1
+          (./usque l4-socks -b 127.0.0.1 -p 1081 > usque-l4.log 2>&1 &)
+          (./usque socks -b 127.0.0.1 -p 1080 > usque-quic.log 2>&1 &)
+          sleep 6
+          cd ..
+          xvfb-run -a -s "-screen 0 1920x1080x24" python3 - <<'PY'
+          import os, signal, subprocess, time
+          def make_prefs(dl):
+              os.makedirs("prof/Default", exist_ok=True)
+              with open("prof/Default/Preferences","w") as f:
+                  f.write('{"download":{"default_directory":"%s","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}' % dl)
+          def titles():
+              try:
+                  r = subprocess.run(["xdotool","search","--name","Google Chrome","getwindowname","%@"], capture_output=True, text=True, timeout=5)
+                  return r.stdout.strip().replace("\n","|")
+              except Exception as e:
+                  return "ERR "+str(e)[:60]
+          for port in [1081, 1080]:
+              print("===== WARP PROXY", port, flush=True)
+              subprocess.run(["rm","-rf","prof","dl"]); os.makedirs("dl", exist_ok=True)
+              make_prefs(os.path.abspath("dl"))
+              args = ["google-chrome", f"--user-data-dir={os.path.abspath('prof')}",
+                      "--no-first-run","--no-default-browser-check","--window-size=1366,768",
+                      "--window-position=40,40","--lang=en-US",
+                      f"--proxy-server=socks5://127.0.0.1:{port}",
+                      "https://dnull.xyz/latest_bs"]
+              logf = open(f"debug/chrome-{port}.log","w")
+              p = subprocess.Popen(args, stdout=logf, stderr=logf, start_new_session=True)
+              try:
+                  for i in range(12):
+                      time.sleep(4)
+                      for x,y in [(300,300),(520,380),(700,450)]:
+                          subprocess.run(["xdotool","mousemove",str(x),str(y)], capture_output=True)
+                          time.sleep(0.15)
+                      tt = titles(); dl = [(f, os.path.getsize(os.path.join("dl", f))) for f in os.listdir("dl")]
+                      print(f"T={(i+1)*4} title={tt!r} dl={dl}", flush=True)
+                      if dl: break
+                      if tt and ("Just a moment" not in tt) and ("Chrome" in tt) and i >= 2:
+                          print("TITLE_CHANGED", tt, flush=True); break
+                  subprocess.run(["import","-window","root",f"debug/shot-{port}.png"], capture_output=True)
+              finally:
+                  try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                  except Exception: pass
+                  time.sleep(1)
+                  try: os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                  except Exception: pass
+                  logf.close()
+          print("DONE", flush=True)
+          PY
+          echo "== usque logs"; tail -n 4 wp/usque-l4.log; tail -n 4 wp/usque-quic.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: raw-debug
-          path: debug/
-          retention-days: 1
-  camoufox:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install Camoufox + xvfb
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -e
-          python3 -m pip install --quiet --disable-pip-version-check "camoufox[geoip]"
-          python3 -m camoufox fetch
-          if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
-          echo "104.18.16.146 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
-      - name: Test Camoufox
-        run: |
-          set -e
-          mkdir -p debug
-          xvfb-run -a -s "-screen 0 1920x1080x24" python3 - <<'PY'
-          import asyncio, subprocess
-          from camoufox.async_api import AsyncCamoufox
-          async def main():
-              async with AsyncCamoufox(headless=False, humanize=True, locale="en-US") as browser:
-                  page = await browser.new_page()
-                  downloads = []
-                  page.on("download", lambda d: downloads.append(d))
-                  try:
-                      await page.goto("https://dnull.xyz/latest_bs", wait_until="domcontentloaded", timeout=90000)
-                  except Exception as e:
-                      print("GOTO_NOTE", str(e)[:200], flush=True)
-                  passed = False
-                  for i in range(10):
-                      try:
-                          title = await page.title()
-                          txt = await page.locator("body").inner_text(timeout=1000)
-                      except Exception as e:
-                          title, txt = "ERR", str(e)[:100]
-                      print(f"T={(i+1)*3} title={title!r} url={page.url[:110]} dl={len(downloads)} txt={txt[:120]!r}", flush=True)
-                      if title and "just a moment" not in title.lower():
-                          passed = True; break
-                      if downloads:
-                          passed = True; break
-                      await page.wait_for_timeout(3000)
-                  cookies = await page.context.cookies()
-                  print("PASSED", passed, "COOKIES", [(c["name"], c["domain"]) for c in cookies], flush=True)
-                  ck = [c for c in cookies if "nullsusercontent" in c["domain"] or "cloudflare" in c["domain"]]
-                  ck_hdr = "; ".join(f"{c['name']}={c['value']}" for c in ck)
-                  ua = await page.evaluate("navigator.userAgent")
-                  url = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
-                  r = subprocess.run(["curl","-sS","-m","30","-A",ua,"-H",f"Cookie: {ck_hdr}","-H","Range: bytes=0-1023","-D","-","-o","debug/chunk.bin",url], capture_output=True, text=True)
-                  print("CURL_OUT", r.stdout[:1200].replace("\r",""), "ERR", r.stderr[:150], flush=True)
-                  await page.screenshot(path="debug/camoufox.png")
-          asyncio.run(main())
-          PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: camoufox-debug
           path: debug/
           retention-days: 1
           if-no-files-found: warn
