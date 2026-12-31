@@ -1,0 +1,98 @@
+name: license probe macos
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download APK via Chrome on macOS
+        run: |
+          set -e
+          mkdir -p out
+          python3 - <<'PY'
+          import os, subprocess, time, tempfile, shutil, struct, hashlib, glob, json
+          cands = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                   "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                   "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
+          chrome = next((c for c in cands if os.path.exists(c)), None)
+          print("chrome", chrome, flush=True)
+          if not chrome:
+              raise RuntimeError("Chrome not found")
+          base = tempfile.mkdtemp(prefix="macdl-")
+          prof = os.path.join(base, "prof"); dl = os.path.join(base, "dl")
+          os.makedirs(os.path.join(prof, "Default"), exist_ok=True); os.makedirs(dl, exist_ok=True)
+          prefs = {"download":{"default_directory":dl,"prompt_for_download":False,"directory_upgrade":True},"safebrowsing":{"enabled":False,"enhanced":False},"profile":{"exit_type":"Normal","exited_cleanly":True}}
+          open(os.path.join(prof, "Default", "Preferences"), "w", encoding="utf-8").write(json.dumps(prefs))
+          args = [chrome, f"--user-data-dir={prof}",
+                  "--no-first-run", "--no-default-browser-check", "--window-size=1366,768", "--lang=en-US",
+                  "--safebrowsing-disable-download-protection", "--safebrowsing-disable-auto-update",
+                  "--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble",
+                  "https://dnull.xyz/latest_bs"]
+          p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          apk = None
+          start = time.time()
+          while time.time() - start < 600:
+              time.sleep(3)
+              files = os.listdir(dl)
+              sizes = []
+              for f in files:
+                  try: sizes.append((f, os.path.getsize(os.path.join(dl, f))))
+                  except OSError: pass
+              if int(time.time()-start) % 15 < 3:
+                  print("t=", int(time.time()-start), "files", sizes[:3], flush=True)
+              crd = [f for f in files if f.endswith(".crdownload")]
+              done = [f for f in files if f.endswith(".apk") and os.path.getsize(os.path.join(dl,f)) > 1300000000]
+              if done and not crd:
+                  apk = os.path.join(dl, done[0]); break
+          try: p.terminate()
+          except Exception: pass
+          if not apk:
+              print("FAILED no apk, files", os.listdir(dl), flush=True)
+              raise SystemExit(1)
+          print("download file", apk, "bytes", os.path.getsize(apk), flush=True)
+          with open(apk, "rb") as f:
+              assert f.read(2) == b"PK"
+              f.seek(0, 2); size = f.tell()
+              f.seek(max(0, size - 65536)); tail = f.read()
+              i = tail.rfind(b"PK\x05\x06"); assert i >= 0
+              cd_off = struct.unpack("<I", tail[i+16:i+20])[0]
+              if cd_off == 0xFFFFFFFF:
+                  j = tail.rfind(b"PK\x06\x06"); cd_off = struct.unpack("<Q", tail[j+48:j+56])[0]
+              f.seek(cd_off - 24); tr = f.read(24)
+              sb_size = struct.unpack("<Q", tr[:8])[0]; assert tr[8:24] == b"APK Sig Block 42"
+              off, end = cd_off - (sb_size + 8) + 8, cd_off - 24
+              blob = None
+              while off < end:
+                  f.seek(off); hdr = f.read(12)
+                  plen = struct.unpack("<Q", hdr[:8])[0]
+                  pid = struct.unpack("<I", hdr[8:12])[0]
+                  if pid == 0x544e3713:
+                      f.seek(off + 12); blob = f.read(plen - 4); break
+                  off += 8 + plen
+              assert blob
+              l1 = struct.unpack("<H", blob[56:58])[0]; l2 = struct.unpack("<H", blob[58+l1:60+l1])[0]
+              assert len(blob) == 60 + l1 + l2
+              open("out/license.bin", "wb").write(blob)
+              print("licence", len(blob), "len1", l1, "len2", l2, "sha256", hashlib.sha256(blob).hexdigest(), flush=True)
+          shutil.rmtree(base, ignore_errors=True)
+          PY
+          ls -l out/
+
+      - name: Upload raw block
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-block
+          path: out/license.bin
+          retention-days: 1
+          if-no-files-found: error
