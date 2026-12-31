@@ -16,25 +16,28 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install Playwright + Chromium
+      - name: Install Playwright + Chromium + Xvfb
         run: |
           set -e
           python3 -m pip install --quiet --disable-pip-version-check playwright
           python3 -m playwright install --with-deps chromium
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xvfb
+          fi
           python3 -c "import playwright; print('playwright ready')"
 
       - name: Resolve + download APK (browser CF challenge on fresh runner IP)
         env:
-          UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          UA: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         run: |
           set -e
           mkdir -p out
-          python3 - "$RUNNER_TEMP/nb.apk" <<'PY'
-          import asyncio, hashlib, os, subprocess, sys, time
+          xvfb-run -a python3 - "$RUNNER_TEMP/nb.apk" <<'PY'
+          import asyncio, os, subprocess, sys, time
           from playwright.async_api import async_playwright
 
           ENTRY = "https://dnull.xyz/latest_bs"
-          UA = os.environ.get("UA") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
           OUT = sys.argv[1]
           if os.path.exists(OUT):
               os.remove(OUT)
@@ -42,129 +45,173 @@ jobs:
           def log(m):
               print(m, flush=True)
 
-          async def solve(browser, context, page, downloads):
-              final_url = None
+          def cf_cleared(cookies):
+              return any(c["name"] == "cf_clearance" and "nullsusercontent.com" in (c.get("domain") or "")
+                         for c in cookies)
+
+          async def human_mouse(page):
+              try:
+                  await page.mouse.move(300, 240)
+                  await page.wait_for_timeout(300)
+                  await page.mouse.move(640, 380, steps=12)
+                  await page.wait_for_timeout(250)
+              except Exception:
+                  pass
+
+          async def try_click_turnstile(page):
+              for fr in page.frames:
+                  if "challenges.cloudflare.com" not in (fr.url or ""):
+                      continue
+                  for sel in ["input[type=checkbox]", "label", "body"]:
+                      try:
+                          loc = fr.locator(sel).first
+                          if await loc.count():
+                              await loc.click(timeout=1500)
+                              log(f"clicked turnstile frame selector={sel}")
+                              return True
+                      except Exception:
+                          continue
+              return False
+
+          async def attempt(p, headless, ua, tag):
+              launch_args = [
+                  "--no-sandbox",
+                  "--disable-dev-shm-usage",
+                  "--disable-blink-features=AutomationControlled",
+                  "--window-size=1366,900",
+              ]
+              kwargs = dict(headless=headless, args=launch_args)
+              if headless:
+                  kwargs["channel"] = "chromium"
+              browser = None
+              try:
+                  browser = await p.chromium.launch(**kwargs)
+              except Exception as e:
+                  log(f"[{tag}] launch failed ({e}), fallback default")
+                  kwargs.pop("channel", None)
+                  browser = await p.chromium.launch(**kwargs)
+              log(f"[{tag}] launched headless={headless} version={browser.version}")
+              context = await browser.new_context(
+                  user_agent=ua,
+                  viewport={"width": 1366, "height": 900},
+                  locale="en-US",
+                  timezone_id="Europe/London",
+                  accept_downloads=True,
+                  extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+              )
+              await context.add_init_script("""
+                  Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+                  Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
+                  Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+                  window.chrome = window.chrome || {runtime: {}};
+              """)
+              downloads = []
+              page = await context.new_page()
+              page.on("download", lambda d: downloads.append(d))
               try:
                   resp = await page.goto(ENTRY, wait_until="domcontentloaded", timeout=90000)
-                  if resp:
-                      log(f"entry http={resp.status} url={page.url}")
-                  final_url = page.url
+                  log(f"[{tag}] entry http={resp.status if resp else None} url={page.url[:180]}")
               except Exception as e:
-                  log(f"entry goto note: {e}")
-                  final_url = page.url
+                  log(f"[{tag}] entry goto note: {e}")
+              clean_url = page.url.split("?")[0]
+              final_url = clean_url
 
-              deadline = time.time() + 120
-              cleared = False
+              deadline = time.time() + (55 if headless else 100)
+              last_log = 0
+              clicked = False
               while time.time() < deadline:
                   if downloads:
-                      log("download event started before clearance wait finished")
-                      return final_url
+                      log(f"[{tag}] download event fired url={page.url[:120]}")
+                      return browser, context, downloads, final_url, True
                   cookies = await context.cookies()
-                  names = sorted({c["name"] for c in cookies})
-                  cf = [c for c in cookies if c["name"] == "cf_clearance"]
-                  if cf:
-                      log(f"cf_clearance acquired domain={cf[0].get('domain')} cookies={names}")
-                      cleared = True
-                      break
+                  if cf_cleared(cookies):
+                      log(f"[{tag}] cf_clearance for nullsusercontent acquired")
+                      return browser, context, downloads, final_url, True
                   try:
                       title = await page.title()
                   except Exception:
                       title = ""
-                  if "just a moment" not in title.lower() and "attention required" not in title.lower() and title:
-                      # challenge may have finished without cf_clearance or page already navigated
-                      log(f"title after load: {title!r} url={page.url}")
-                      if page.url and page.url != ENTRY:
-                          cleared = True
-                          break
+                  if time.time() - last_log >= 8:
+                      last_log = time.time()
+                      ck = [(c["name"], c.get("domain")) for c in cookies]
+                      frames = [f.url[:90] for f in page.frames if "challenges.cloudflare" in (f.url or "")]
+                      log(f"[{tag}] wait title={title!r} url={page.url[:120]} cookies={ck} cf_frames={frames}")
+                  if not clicked and title and "just a moment" in title.lower():
+                      await human_mouse(page)
+                      clicked = await try_click_turnstile(page)
                   await asyncio.sleep(2)
-
-              if not cleared and not downloads:
-                  try:
-                      title = await page.title()
-                      body = (await page.content())[:400].replace("\n", " ")
-                  except Exception:
-                      title, body = "", ""
-                  log(f"CHALLENGE NOT PASSED title={title!r} url={page.url} body={body!r}")
-                  return final_url
-
-              if not final_url or final_url == ENTRY:
-                  final_url = page.url
-              log(f"final_url={final_url}")
-
-              if downloads:
-                  return final_url
 
               try:
-                  await page.goto(final_url, wait_until="commit", timeout=120000)
+                  title = await page.title()
+                  body = (await page.content())[:600].replace("\n", " ")
+                  log(f"[{tag}] NOT CLEARED title={title!r} url={page.url[:180]} body={body!r}")
               except Exception as e:
-                  log(f"goto apk note: {e}")
+                  log(f"[{tag}] NOT CLEARED (no body: {e})")
+              return browser, context, downloads, final_url, False
 
-              for _ in range(90):
+          async def save_via_browser_or_curl(context, page, downloads, final_url, ua, tag):
+              if downloads:
+                  d = downloads[-1]
+                  log(f"[{tag}] browser download suggested={d.suggested_filename}")
+                  try:
+                      await d.save_as(OUT)
+                      if os.path.exists(OUT) and os.path.getsize(OUT) > 0:
+                          return True
+                  except Exception as e:
+                      log(f"[{tag}] download save error: {e}")
+              # navigate to clean apk url from browser context
+              try:
+                  if page.url.split("?")[0] != final_url:
+                      try:
+                          await page.goto(final_url, wait_until="commit", timeout=120000)
+                      except Exception as e:
+                          log(f"[{tag}] goto apk note: {e}")
+                  for _ in range(45):
+                      if downloads:
+                          break
+                      await asyncio.sleep(2)
                   if downloads:
-                      break
-                  await asyncio.sleep(2)
-              return final_url
+                      d = downloads[-1]
+                      log(f"[{tag}] browser download (2nd) suggested={d.suggested_filename}")
+                      await d.save_as(OUT)
+                      if os.path.exists(OUT) and os.path.getsize(OUT) > 0:
+                          return True
+              except Exception as e:
+                  log(f"[{tag}] browser download path error: {e}")
+              # curl with browser cookies
+              cookies = await context.cookies()
+              cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+              log(f"[{tag}] curl fallback cookies={[(c['name'], c.get('domain')) for c in cookies]}")
+              r = subprocess.run([
+                  "curl", "-sS", "-L", "--fail", "--max-time", "900",
+                  "--connect-timeout", "20", "-A", ua,
+                  "-H", f"Cookie: {cookie_hdr}",
+                  "-w", "%{http_code}", "-o", OUT, final_url,
+              ], capture_output=True, text=True)
+              log(f"[{tag}] curl fallback rc={r.returncode} http={r.stdout.strip()} err={r.stderr.strip()[:300]}")
+              return r.returncode == 0 and os.path.exists(OUT) and os.path.getsize(OUT) > 0
 
           async def main():
               async with async_playwright() as p:
-                  launch_args = [
-                      "--no-sandbox",
-                      "--disable-dev-shm-usage",
-                      "--disable-blink-features=AutomationControlled",
-                  ]
-                  browser = None
-                  try:
-                      browser = await p.chromium.launch(channel="chromium", headless=True, args=launch_args)
-                      log("launched chromium channel=chromium headless=new")
-                  except Exception as e:
-                      log(f"channel chromium launch failed ({e}), using bundled")
-                      browser = await p.chromium.launch(headless=True, args=launch_args)
-                  context = await browser.new_context(
-                      user_agent=UA,
-                      viewport={"width": 1366, "height": 900},
-                      locale="en-US",
-                      timezone_id="Europe/London",
-                      accept_downloads=True,
-                      extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
-                  )
-                  await context.add_init_script("""
-                      Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-                      Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
-                      Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-                      window.chrome = window.chrome || {runtime: {}};
-                  """)
-                  downloads = []
-                  page = await context.new_page()
-                  page.on("download", lambda d: downloads.append(d))
-
-                  final_url = await solve(browser, context, page, downloads)
+                  # resolve real browser version for consistent UA
+                  probe = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+                  ver = probe.version
+                  await probe.close()
+                  ua = os.environ.get("UA", "").replace("131.0.0.0", ver)
+                  log(f"ua={ua}")
 
                   saved = False
-                  if downloads:
-                      d = downloads[-1]
-                      log(f"browser download suggested={d.suggested_filename}")
+                  for headless, tag in [(True, "headless"), (False, "headful")]:
+                      browser, context, downloads, final_url, ok = await attempt(p, headless, ua, tag)
+                      if ok:
+                          page = context.pages[0] if context.pages else await context.new_page()
+                          saved = await save_via_browser_or_curl(context, page, downloads, final_url, ua, tag)
                       try:
-                          await d.save_as(OUT)
-                          saved = os.path.exists(OUT) and os.path.getsize(OUT) > 0
-                      except Exception as e:
-                          log(f"download save error: {e}")
-
-                  if not saved:
-                      cookies = await context.cookies()
-                      cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
-                      log(f"browser download unavailable, curl fallback cookies={[c['name'] for c in cookies]}")
-                      r = subprocess.run([
-                          "curl", "-sS", "-L", "--fail", "--max-time", "900",
-                          "--connect-timeout", "20", "-A", UA,
-                          "-H", f"Cookie: {cookie_hdr}",
-                          "-w", "%{http_code}", "-o", OUT, final_url,
-                      ], capture_output=True, text=True)
-                      log(f"curl fallback rc={r.returncode} http={r.stdout.strip()} err={r.stderr.strip()[:300]}")
-
-                  try:
-                      await browser.close()
-                  except Exception:
-                      pass
+                          await browser.close()
+                      except Exception:
+                          pass
+                      if saved:
+                          break
 
                   if not os.path.exists(OUT):
                       log("FAILED: no output file")
@@ -181,8 +228,8 @@ jobs:
           PY
           code=0
           [ -s "$RUNNER_TEMP/nb.apk" ] || code=1
-          echo "download http=$([ "$code" = 0 ] && echo 200 || echo 403) bytes=$(stat -c %s "$RUNNER_TEMP/nb.apk" 2>/dev/null || echo 0)"
-          ls -l "$RUNNER_TEMP/nb.apk"
+          echo "download bytes=$(stat -c %s "$RUNNER_TEMP/nb.apk" 2>/dev/null || echo 0)"
+          ls -l "$RUNNER_TEMP/nb.apk" 2>/dev/null || true
           exit $code
 
       - name: Extract licence block 0x544e3713
