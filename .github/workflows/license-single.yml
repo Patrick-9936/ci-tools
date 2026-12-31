@@ -78,13 +78,20 @@ jobs:
               d=z.read("lib/arm64-v8a/libg.so"); print("LIBG", hashlib.sha256(d).hexdigest(), len(d))
           except Exception as e: print("LIBG ERR", e)
           PY
-          python3 -m pip install --quiet --disable-pip-version-check androguard
-          python3 - "$APK_PATH" <<PY2
-          import sys
-          from androguard.core.apk import APK
-          a=APK(sys.argv[1])
-          print("VER", a.get_androidversion_name(), a.get_androidversion_code(), a.get_package())
-          PY2
+          python3 - "$APK_PATH" <<PY3
+          import sys, struct
+          f=open(sys.argv[1],"rb")
+          f.seek(0,2); size=f.tell(); f.seek(size-65536); tail=f.read()
+          i=tail.rfind(b"PK\x05\x06"); cd=struct.unpack("<I", tail[i+16:i+20])[0]
+          f.seek(cd-24); tr=f.read(24); sb=struct.unpack("<Q", tr[:8])[0]
+          off=cd-sb; end=cd-24
+          while off+12<=end:
+              f.seek(off); h=f.read(12); plen=struct.unpack("<Q", h[:8])[0]; pid=struct.unpack("<I", h[8:12])[0]
+              print("PAIR", hex(pid), plen)
+              if pid==0x544e3713:
+                  f.seek(off+12); b=f.read(24); print("LICHEAD", b.hex())
+              off+=8+plen
+          PY3
 
       - name: Extract licence block 0x544e3713
         shell: bash
