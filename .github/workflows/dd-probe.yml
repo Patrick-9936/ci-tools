@@ -18,6 +18,10 @@ on:
         description: "max wait for download start"
         required: false
         default: "480"
+      start_url:
+        description: "start page"
+        required: false
+        default: "https://dnull.xyz/latest_bs"
 
 permissions:
   contents: read
@@ -39,6 +43,7 @@ jobs:
           LANG_IN: ${{ inputs.lang }}
           ACCEPT_LANG: ${{ inputs.accept_lang }}
           WAIT_SECS: ${{ inputs.wait_secs }}
+          START_URL_IN: ${{ inputs.start_url }}
         run: |
           set -e
           mkdir -p out
@@ -51,7 +56,7 @@ jobs:
           accept_lang = os.environ.get("ACCEPT_LANG", "en-US,en;q=0.9").strip()
           wait_secs = int(os.environ.get("WAIT_SECS", "480"))
           APK_URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
-          START_URL = "https://dnull.xyz/latest_bs"
+          START_URL = os.environ.get("START_URL_IN", "https://dnull.xyz/latest_bs").strip() or "https://dnull.xyz/latest_bs"
           MIN_APK = 1300000000
           def log(*a): print(*a, flush=True)
           log("PROXY=", proxy, "LANG=", lang, "ACCEPT=", accept_lang)
