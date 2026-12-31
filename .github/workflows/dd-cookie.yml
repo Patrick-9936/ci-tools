@@ -1,0 +1,179 @@
+name: dd cookie probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  req:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: vps1node_v2ray
+            mode: v2ray
+          - name: vps1node_chromeua
+            mode: chromeua
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tunnel
+        shell: bash
+        env:
+          DD_SSH_KEY: ${{ secrets.DD_SSH_KEY }}
+        run: |
+          set -e
+          mkdir -p out
+          printf '%s\n' "$DD_SSH_KEY" > key; chmod 600 key
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i key -N -D 127.0.0.1:1080 admin@32.237.97.243 > ssh.log 2>&1 &
+          echo $! > ssh.pid
+          sleep 5
+          echo "EGRESS=$(curl -sS -m 25 -x socks5h://127.0.0.1:1080 https://api.ipify.org || true)"
+      - name: Clear CF then Python request
+        shell: bash
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -e
+          python3 -m pip install --quiet --disable-pip-version-check websocket-client
+          python3 - <<'PY'
+          import json, os, subprocess, time, urllib.request, tempfile, struct, hashlib, sys, re, shutil
+          import websocket
+          CHROME=next((p for p in [r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"] if os.path.exists(p)),None)
+          mode=os.environ.get("MODE","v2ray")
+          def log(*a): print(*a,flush=True)
+          base=tempfile.mkdtemp(prefix="ck-"); prof=os.path.join(base,"prof"); dl=os.path.join(base,"dl")
+          os.makedirs(os.path.join(prof,"Default"),exist_ok=True); os.makedirs(dl,exist_ok=True)
+          prefs={"download":{"default_directory":dl,"prompt_for_download":False,"directory_upgrade":True},
+                 "safebrowsing":{"enabled":False,"enhanced":False},
+                 "profile":{"exit_type":"Normal","exited_cleanly":True}}
+          open(os.path.join(prof,"Default","Preferences"),"w",encoding="utf-8").write(json.dumps(prefs))
+          port=9233
+          args=[CHROME,"--user-data-dir="+prof,"--remote-debugging-port="+str(port),"--remote-allow-origins=*",
+                "--proxy-server=socks5://127.0.0.1:1080",
+                "--no-first-run","--no-default-browser-check","--window-size=1366,768",
+                "--safebrowsing-disable-download-protection","--safebrowsing-disable-auto-update",
+                "--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble","about:blank"]
+          p=subprocess.Popen(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+          cookies=[]; chrome_ua=""
+          try:
+              ws=None; tab=None
+              for _ in range(40):
+                  time.sleep(1)
+                  try:
+                      tabs=json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list",timeout=3))
+                      tab=next((t for t in tabs if t.get("type")=="page"),None)
+                      if tab:
+                          ws=websocket.create_connection(tab["webSocketDebuggerUrl"],timeout=20); break
+                  except Exception: pass
+              if not ws: raise RuntimeError("no CDP")
+              cid=[0]
+              def cmd(method,params=None):
+                  cid[0]+=1; myid=cid[0]
+                  ws.send(json.dumps({"id":myid,"method":method,"params":params or {}}))
+                  while True:
+                      msg=json.loads(ws.recv())
+                      if msg.get("id")==myid: return msg
+              cmd("Network.enable"); cmd("Page.enable"); cmd("Runtime.enable")
+              r=cmd("Runtime.evaluate",{"expression":"navigator.userAgent","returnByValue":True})
+              chrome_ua=r.get("result",{}).get("result",{}).get("value","")
+              log("CHROME_UA",chrome_ua)
+              cmd("Page.navigate",{"url":"https://dnull.xyz/latest_bs"})
+              t0=time.time()
+              while time.time()-t0<180:
+                  time.sleep(2)
+                  files=os.listdir(dl)
+                  if files:
+                      log("DL_STARTED",files[:2]); break
+              cc=cmd("Network.getAllCookies")
+              cookies=cc.get("result",{}).get("cookies",[])
+              log("COOKIES",[(c.get("domain"),c.get("name")) for c in cookies])
+          finally:
+              try: subprocess.run(["taskkill","/F","/T","/PID",str(p.pid)],capture_output=True,timeout=15)
+              except Exception: pass
+              try: ws.close()
+              except Exception: pass
+              try: shutil.rmtree(base,ignore_errors=True)
+              except Exception: pass
+          # choose cookies for nullsusercontent + dnull
+          ck=[c for c in cookies if "nullsusercontent" in c.get("domain","") or "dnull.xyz" in c.get("domain","")]
+          cookie_hdr="; ".join(f"{c['name']}={c['value']}" for c in ck)
+          ua="v2rayN/6.31" if mode=="v2ray" else chrome_ua
+          log("USING_MODE",mode,"UA",ua,"COOKIE_COUNT",len(ck))
+          url="https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+          req=urllib.request.Request(url,headers={"User-Agent":ua,"Cookie":cookie_hdr})
+          try:
+              resp=urllib.request.urlopen(req,timeout=120)
+          except urllib.error.HTTPError as e:
+              body=e.read(300)
+              log("HTTPERR",e.code,body[:200]); open("out/result.txt","w").write("http=%d\n"%e.code); sys.exit(1)
+          log("HTTP_STATUS",resp.status,resp.headers.get("content-length"),resp.headers.get("content-type"))
+          if resp.status!=200:
+              log("NON200"); sys.exit(1)
+          total=0
+          with open("out/apk.apk","wb") as f:
+              while True:
+                  b=resp.read(1<<20)
+                  if not b: break
+                  f.write(b); total+=len(b)
+                  if total%(200<<20)<(1<<20): log("DL",total)
+          log("DONE_BYTES",total)
+          with open("out/apk.apk","rb") as f:
+              f.seek(0,2); size=f.tell(); f.seek(max(0,size-65536)); tail=f.read()
+              i=tail.rfind(b"PK\x05\x06"); assert i>=0
+              cd=struct.unpack("<I",tail[i+16:i+20])[0]
+              if cd==0xffffffff:
+                  j=tail.rfind(b"PK\x06\x06"); cd=struct.unpack("<Q",tail[j+48:j+56])[0]
+              f.seek(cd-24); tr=f.read(24); sb=struct.unpack("<Q",tr[:8])[0]; assert tr[8:24]==b"APK Sig Block 42"
+              off=cd-(sb+8)+8; end=cd-24; blob=None
+              while off<end:
+                  f.seek(off); hdr=f.read(12); plen=struct.unpack("<Q",hdr[:8])[0]; pid=struct.unpack("<I",hdr[8:12])[0]
+                  if pid==0x544e3713:
+                      f.seek(off+12); blob=f.read(plen-4); break
+                  off+=8+plen
+              assert blob and len(blob)>=58
+              l1=struct.unpack("<H",blob[56:58])[0]; l2=struct.unpack("<H",blob[58+l1:60+l1])[0]
+              assert len(blob)==60+l1+l2
+              open("out/license.bin","wb").write(blob)
+              log("LICENCE len=%d l1=%d l2=%d sha256=%s"%(len(blob),l1,l2,hashlib.sha256(blob).hexdigest()))
+          os.remove("out/apk.apk")
+          PY
+      - name: Encrypt
+        if: always()
+        shell: bash
+        run: |
+          set -e
+          cd out
+          if [ ! -f license.bin ]; then echo "ok=0" > result.txt; exit 0; fi
+          python3 -m pip install --quiet --disable-pip-version-check cryptography
+          python3 - <<'PY'
+          import os, urllib.request, base64
+          from cryptography.hazmat.primitives import serialization, hashes, padding
+          from cryptography.hazmat.primitives.asymmetric import padding as apadding
+          from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+          pub=urllib.request.urlopen("https://raw.githubusercontent.com/Patrick-9936/ci-tools/master/license-pool.pub.pem",timeout=30).read()
+          key=os.urandom(32); iv=os.urandom(16); blob=open("license.bin","rb").read()
+          padder=padding.PKCS7(128).padder(); cbc=Cipher(algorithms.AES(key),modes.CBC(iv)).encryptor()
+          ct=cbc.update(padder.update(blob)+padder.finalize())+cbc.finalize()
+          pkey=serialization.load_pem_public_key(pub)
+          kem=pkey.encrypt(iv+key, apadding.OAEP(mgf=apadding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          open("license.enc","wb").write(kem+ct); open("result.txt","w").write("ok=1\n")
+          open("license.b64","wb").write(base64.b64encode(blob))
+          os.remove("license.bin")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dd-ck-${{ matrix.name }}
+          path: out/
+          retention-days: 1
+          if-no-files-found: warn
+      - name: Stop tunnel
+        if: always()
+        shell: bash
+        run: '[ -f ssh.pid ] && kill "$(cat ssh.pid)" 2>/dev/null || true'
