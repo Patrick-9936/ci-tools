@@ -30,7 +30,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Patrick-9936/nulls-headless-client
-          ref: master
+          ref: main
           path: client
 
       - name: Download APK via real Chrome (passes CF challenge)
