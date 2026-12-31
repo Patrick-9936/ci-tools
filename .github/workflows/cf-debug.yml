@@ -19,15 +19,13 @@ jobs:
         run: |
           set -e
           python3 -m pip install --quiet --disable-pip-version-check patchright
-          python3 -m playwright install --with-deps chromium >/dev/null 2>&1 || true
           if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
-          (google-chrome --version || true)
-      - name: Debug CF page
+      - name: Debug CF page with console/network
         run: |
           set -e
           mkdir -p debug
           xvfb-run -a python3 - <<'PY'
-          import asyncio, os, tempfile
+          import asyncio, tempfile, time
           from patchright.async_api import async_playwright
           async def main():
               async with async_playwright() as p:
@@ -39,52 +37,26 @@ jobs:
                       args=["--no-sandbox","--disable-dev-shm-usage","--window-size=1366,900"],
                   )
                   page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                  page.on("console", lambda m: print("CONSOLE", m.type, m.text[:400], flush=True))
+                  page.on("pageerror", lambda e: print("PAGEERROR", str(e)[:400], flush=True))
+                  page.on("requestfailed", lambda r: print("REQFAIL", r.url[:200], r.failure, flush=True))
+                  def on_resp(r):
+                      if any(k in r.url for k in ["challenge", "cdn-cgi", "turnstile", "nullsusercontent"]):
+                          print("RESP", r.status, r.url[:200], flush=True)
+                  page.on("response", on_resp)
                   await page.goto("https://dnull.xyz/latest_bs", wait_until="domcontentloaded", timeout=90000)
-                  print("url", page.url[:200], flush=True)
-                  await page.wait_for_timeout(12000)
-                  print("title", await page.title(), flush=True)
-                  await page.screenshot(path="debug/shot1.png")
-                  info = await page.evaluate("""() => {
-                    const out = {};
-                    out.iframes = [...document.querySelectorAll('iframe')].map(f => ({
-                      src: (f.src||'').slice(0,200), id: f.id, name: f.name,
-                      rect: f.getBoundingClientRect().toJSON(), html: f.outerHTML.slice(0,500)
-                    }));
-                    out.all = [...document.querySelectorAll('*')].filter(e => e.shadowRoot).map(e => ({tag:e.tagName, id:e.id, html: e.shadowRoot.innerHTML.slice(0,1000)}));
-                    out.visibleText = document.body ? document.body.innerText.slice(0,1000) : '';
-                    out.html = document.documentElement.outerHTML.slice(0,3000);
-                    return out;
-                  }""")
-                  import json
-                  print("INFO", json.dumps(info)[:12000], flush=True)
-                  frames_info = []
-                  for fr in page.frames:
+                  for i in range(6):
+                      await page.wait_for_timeout(5000)
+                      print(f"T={i*5+5} title={await page.title()!r} url={page.url[:150]}", flush=True)
                       try:
-                          b = await fr.frame_element()
-                          bb = await b.bounding_box()
-                          txt = await fr.locator("body").inner_text(timeout=1000)
-                          html = await fr.locator("body").evaluate("e => e.outerHTML.slice(0,1500)")
+                          txt = await page.locator("body").inner_text(timeout=1000)
+                          print("TXT", txt[:500].replace("\n"," | "), flush=True)
                       except Exception as e:
-                          bb, txt, html = None, "", str(e)[:150]
-                      frames_info.append({"url": fr.url[:200], "bbox": bb, "text": txt[:300], "html": html[:1500]})
-                  print("FRAMES", json.dumps(frames_info)[:12000], flush=True)
-                  # try click any turnstile checkbox area if iframe exists
-                  for fr in page.frames:
-                      if "challenges.cloudflare.com" in (fr.url or ""):
-                          try:
-                              fe = await fr.frame_element()
-                              bb = await fe.bounding_box()
-                              print("CF_FRAME_BBOX", bb, flush=True)
-                              if bb and bb["width"] > 20:
-                                  await page.mouse.move(bb["x"]+20, bb["y"]+bb["height"]/2, steps=10)
-                                  await page.wait_for_timeout(300)
-                                  await page.mouse.click(bb["x"]+30, bb["y"]+bb["height"]/2)
-                                  print("clicked", flush=True)
-                          except Exception as e:
-                              print("click err", str(e)[:200], flush=True)
-                  await page.wait_for_timeout(10000)
-                  await page.screenshot(path="debug/shot2.png")
-                  print("after title", await page.title(), "url", page.url[:200], flush=True)
+                          print("TXTERR", str(e)[:100], flush=True)
+                  await page.screenshot(path="debug/shot3.png")
+                  cookies = await ctx.cookies()
+                  print("COOKIES", [(c["name"], c["domain"], c["value"][:20]) for c in cookies], flush=True)
+                  print("FRAMES", [(f.url[:150]) for f in page.frames], flush=True)
                   await ctx.close()
           asyncio.run(main())
           PY
