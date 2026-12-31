@@ -32,7 +32,7 @@ jobs:
         shell: bash
         run: |
           python3 -m pip install --quiet --disable-pip-version-check websocket-client requests
-          New-Item -ItemType Directory -Force -Path out | Out-Null
+          mkdir -p out
           python3 - <<'PY'
           import json, os, subprocess, time, urllib.request, urllib.error, signal, tempfile, shutil, sys
           import websocket, requests
