@@ -1,0 +1,144 @@
+name: license probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      proxy:
+        description: "Chrome --proxy-server value (empty = direct)"
+        required: false
+        default: ""
+      accept_lang:
+        description: "Chrome --accept-lang value (empty = default)"
+        required: false
+        default: ""
+      lang:
+        description: "Chrome --lang value (empty = default)"
+        required: false
+        default: ""
+      extra:
+        description: "extra chrome args (space separated)"
+        required: false
+        default: ""
+      tag:
+        description: "artifact tag"
+        required: false
+        default: "p"
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download APK via real Chrome (parameterized)
+        shell: pwsh
+        env:
+          P_PROXY: ${{ inputs.proxy }}
+          P_ACCEPT_LANG: ${{ inputs.accept_lang }}
+          P_LANG: ${{ inputs.lang }}
+          P_EXTRA: ${{ inputs.extra }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $chrome = @("C:\Program Files\Google\Chrome\Application\chrome.exe","C:\Program Files (x86)\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $chrome) { throw "Chrome not found" }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $prof = Join-Path $env:RUNNER_TEMP "prof"
+          $dl = Join-Path $env:RUNNER_TEMP "dl"
+          Remove-Item -Recurse -Force $prof,$dl -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "$prof\Default",$dl | Out-Null
+          $dlJson = $dl.Replace('\','\\')
+          $prefs = '{"download":{"default_directory":"' + $dlJson + '","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":false,"enhanced":false},"profile":{"exit_type":"Normal","exited_cleanly":true}}'
+          Set-Content -Path "$prof\Default\Preferences" -Value $prefs -Encoding UTF8
+          $args = @("--user-data-dir=$prof","--no-first-run","--no-default-browser-check","--window-size=1366,768","--lang=en-US","--safebrowsing-disable-download-protection","--safebrowsing-disable-auto-update","--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble")
+          if ($env:P_LANG) { $args += "--lang=$($env:P_LANG)" }
+          if ($env:P_ACCEPT_LANG) { $args += "--accept-lang=$($env:P_ACCEPT_LANG)" }
+          if ($env:P_PROXY) { $args += "--proxy-server=$($env:P_PROXY)" }
+          if ($env:P_EXTRA) { $args += ($env:P_EXTRA -split "\s+" | Where-Object { $_ }) }
+          $args += "https://dnull.xyz/latest_bs"
+          Write-Output "ARGS=$($args -join " ")"
+          $p = Start-Process -FilePath $chrome -ArgumentList $args -PassThru
+          Write-Output "chrome pid=$($p.Id)"
+          $apk = $null
+          for ($i=0; $i -lt 100; $i++) {
+            Start-Sleep -Seconds 3
+            $files = Get-ChildItem $dl -ErrorAction SilentlyContinue
+            $crd = $files | Where-Object { $_.Name -like "*.crdownload" }
+            $done = $files | Where-Object { ($_.Name -like "*.apk") -and ($_.Length -gt 1300000000) }
+            if ($done -and -not $crd) { $apk = $done | Select-Object -First 1; break }
+            if ($i % 5 -eq 0) {
+              Write-Output "wait t=$((($i+1)*3)) files=[$(($files | ForEach-Object { "$($_.Name):$($_.Length)" }) -join ",")]"
+            }
+          }
+          if (-not $apk) {
+            $files = Get-ChildItem $dl -ErrorAction SilentlyContinue
+            Write-Output "final files=[$(($files | ForEach-Object { "$($_.Name):$($_.Length)" }) -join ",")]"
+            $done = $files | Where-Object { $_.Length -gt 1300000000 -and $_.Name -notlike "*.crdownload" } | Select-Object -First 1
+            if ($done) { $apk = $done }
+          }
+          Stop-Process -Name chrome -Force -ErrorAction SilentlyContinue
+          if (-not $apk) { Write-Output "FAILED: no apk"; exit 1 }
+          $len = (Get-Item $apk.FullName).Length
+          $fs = [System.IO.File]::OpenRead($apk.FullName)
+          $b = New-Object byte[] 4
+          [void]$fs.Read($b,0,4)
+          $fs.Close()
+          $head = [System.Text.Encoding]::ASCII.GetString($b[0..1])
+          Write-Output "download file=$($apk.Name) bytes=$len head=$head"
+          if ($len -lt 1300000000 -or $head -ne "PK") { Write-Output "FAILED: bad apk"; exit 1 }
+          Write-Output "APK_PATH=$($apk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Extract licence block 0x544e3713
+        shell: bash
+        run: |
+          set -e
+          python3 - "$APK_PATH" "out/license.bin" <<'PY'
+          import sys, struct, hashlib
+          apk, out = sys.argv[1], sys.argv[2]
+          with open(apk, 'rb') as f:
+              assert f.read(2) == b'PK', 'not a zip/apk'
+              f.seek(0, 2); size = f.tell()
+              f.seek(max(0, size - 65536)); tail = f.read()
+              i = tail.rfind(b'PK\x05\x06')
+              assert i >= 0, 'EOCD not found'
+              cd_off = struct.unpack('<I', tail[i+16:i+20])[0]
+              if cd_off == 0xFFFFFFFF:
+                  j = tail.rfind(b'PK\x06\x06')
+                  assert j >= 0, 'zip64 EOCD not found'
+                  cd_off = struct.unpack('<Q', tail[j+48:j+56])[0]
+              f.seek(cd_off - 24); tr = f.read(24)
+              sb_size = struct.unpack('<Q', tr[:8])[0]
+              assert tr[8:24] == b'APK Sig Block 42', 'no APK Sig Block 42'
+              off, end = cd_off - (sb_size + 8) + 8, cd_off - 24
+              blob = None
+              while off < end:
+                  f.seek(off); hdr = f.read(12)
+                  plen = struct.unpack('<Q', hdr[:8])[0]
+                  pid = struct.unpack('<I', hdr[8:12])[0]
+                  if pid == 0x544e3713:
+                      f.seek(off + 12); blob = f.read(plen - 4)
+                      break
+                  off += 8 + plen
+              assert blob and len(blob) >= 58, 'licence pair not found'
+              l1 = struct.unpack('<H', blob[56:58])[0]
+              l2 = struct.unpack('<H', blob[58+l1:60+l1])[0]
+              assert len(blob) == 60 + l1 + l2, f'bad layout {len(blob)} != 60+{l1}+{l2}'
+              assert len(blob) <= 8192
+              open(out, 'wb').write(blob)
+              print('licence', len(blob), 'len1', l1, 'len2', l2, 'sha256', hashlib.sha256(blob).hexdigest())
+          PY
+          ls -l out/
+
+      - name: Upload raw block
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-block
+          path: out/license.bin
+          retention-days: 1
+          if-no-files-found: error
