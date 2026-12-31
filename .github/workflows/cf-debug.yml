@@ -15,102 +15,60 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install xvfb + websocket-client
+      - name: Install xvfb
         run: |
           set -e
-          python3 -m pip install --quiet --disable-pip-version-check websocket-client
           if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
           echo "104.18.16.146 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
-      - name: Chrome through usque WARP proxies
+      - name: Raw chrome without any debugging port
         run: |
           set -e
-          mkdir -p wp dl prof/Default debug
+          mkdir -p wp debug
           cd wp
           curl -sSL -m 60 -o usque.zip "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip"
           unzip -o -q usque.zip
           chmod +x usque
           printf 'y\n' | ./usque register -n runner >/dev/null 2>&1
           (./usque l4-socks -b 127.0.0.1 -p 1081 > usque-l4.log 2>&1 &)
-          (./usque socks -b 127.0.0.1 -p 1080 > usque-quic.log 2>&1 &)
-          sleep 6
+          sleep 5
           cd ..
-          cat > prof/Default/Preferences <<'JSON'
-          {"download":{"default_directory":"REPL_DL","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true}}
+          for mode in direct warp; do
+            echo "===== MODE $mode"
+            rm -rf prof dl debug/chrome.log; mkdir -p prof/Default dl
+            cat > prof/Default/Preferences <<'JSON'
+          {"download":{"default_directory":"REPL_DL","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}
           JSON
-          sed -i "s#REPL_DL#$PWD/dl#" prof/Default/Preferences
-          for port in 1081 1080; do
-            echo "===== TRY PROXY PORT $port"
-            rm -rf dl/* debug/chrome.log
-            xvfb-run -a python3 - "$port" <<'PY'
-          import json, os, subprocess, sys, time, urllib.request
-          import websocket
-          port = sys.argv[1]
-          prof = os.path.abspath("prof")
-          dl = os.path.abspath("dl")
-          cmd = ["google-chrome",
-                 f"--user-data-dir={prof}",
-                 "--no-first-run", "--no-default-browser-check",
-                 "--disable-dev-shm-usage",
-                 "--window-size=1366,900",
-                 f"--proxy-server=socks5://127.0.0.1:{port}",
-                 "--remote-debugging-port=9222",
-                 "--remote-allow-origins=*",
-                 "--disable-features=Translate,MediaRouter",
-                 "https://dnull.xyz/latest_bs"]
+            sed -i "s#REPL_DL#$PWD/dl#" prof/Default/Preferences
+            if [ "$mode" = warp ]; then PX="--proxy-server=socks5://127.0.0.1:1081"; else PX=""; fi
+            xvfb-run -a python3 - "$mode" "$PX" <<'PY'
+          import glob, os, signal, subprocess, sys, time
+          mode, px = sys.argv[1], sys.argv[2]
+          args = ["google-chrome", f"--user-data-dir={os.path.abspath('prof')}",
+                  "--no-first-run", "--no-default-browser-check", "--window-size=1366,900"]
+          if px: args.append(px)
+          args.append("https://dnull.xyz/latest_bs")
           logf = open("debug/chrome.log", "w")
-          p = subprocess.Popen(cmd, stdout=logf, stderr=logf)
-          print("chrome pid", p.pid, "proxy port", port, flush=True)
-          passed = False
-          pages = []
+          p = subprocess.Popen(args, stdout=logf, stderr=logf, start_new_session=True)
+          print("started", mode, p.pid, flush=True)
           try:
-              for i in range(12):
+              for i in range(8):
                   time.sleep(4)
-                  try:
-                      targets = json.load(urllib.request.urlopen("http://127.0.0.1:9222/json", timeout=5))
-                  except Exception as e:
-                      print("CDP_ERR", str(e)[:100], flush=True); targets = []
-                  pages = [t for t in targets if t.get("type") == "page"]
-                  tt = [(t.get("title"), t.get("url","")[:70]) for t in pages]
-                  print(f"T={(i+1)*4} targets={tt} files={os.listdir(dl)}", flush=True)
-                  if pages and pages[0].get("title") not in ("Just a moment...", "", None):
-                      passed = True
-                      break
-                  if any(f.endswith(".apk") or f.endswith(".crdownload") for f in os.listdir(dl)):
-                      passed = True
-                      break
-              cookies = []
-              ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
-              if pages:
-                  try:
-                      ws = websocket.create_connection(pages[0]["webSocketDebuggerUrl"], timeout=5, suppress_origin=True)
-                      ws.send(json.dumps({"id": 1, "method": "Network.getAllCookies"}))
-                      r = json.loads(ws.recv()); cookies = r.get("result", {}).get("cookies", [])
-                      ws.send(json.dumps({"id": 2, "method": "Runtime.evaluate", "params": {"expression": "navigator.userAgent"}}))
-                      rr = json.loads(ws.recv()); ua = rr.get("result", {}).get("result", {}).get("value", ua)
-                      ws.close()
-                  except Exception as e:
-                      print("WSERR", str(e)[:120], flush=True)
-              print("PASSED", passed, "COOKIE_NAMES", [(c["name"], c["domain"]) for c in cookies], "UA", ua, flush=True)
-              # kill chrome before download finishes
-              p.terminate()
-              try: p.wait(timeout=3)
-              except Exception: p.kill()
-              ck = [c for c in cookies if "nullsusercontent" in c["domain"]]
-              cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in ck)
-              url = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
-              r = subprocess.run(["curl","-sS","-m","30","-x",f"socks5h://127.0.0.1:{port}","-A",ua,"-H",f"Cookie: {cookie_hdr}","-H","Range: bytes=0-1023","-D","-","-o",f"debug/chunk{port}.bin",url], capture_output=True, text=True)
-              print("CURL_OUT", r.stdout[:1000].replace("\r",""), "ERR", r.stderr[:150], flush=True)
-              if os.path.exists(f"debug/chunk{port}.bin"):
-                  print("CHUNK_HEAD", open(f"debug/chunk{port}.bin","rb").read(16), "SIZE", os.path.getsize(f"debug/chunk{port}.bin"), flush=True)
+                  files = [(f, os.path.getsize(os.path.join("dl", f))) for f in os.listdir("dl")]
+                  print(f"T={(i+1)*4} dl={files}", flush=True)
+                  if files: break
           finally:
-              try: p.terminate(); p.wait(timeout=3)
-              except Exception:
-                  try: p.kill()
-                  except Exception: pass
+              try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+              except Exception: pass
+              time.sleep(1)
+              try: os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+              except Exception: pass
               logf.close()
+          # inspect cookies sqlite if exists
+          for c in glob.glob("prof/**/Cookies", recursive=True):
+              print("COOKIES_DB", c, os.path.getsize(c), flush=True)
           PY
           done
-          echo "== usque logs"; tail -n 5 wp/usque-l4.log; tail -n 5 wp/usque-quic.log
+          echo "== usque log"; tail -n 5 wp/usque-l4.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
