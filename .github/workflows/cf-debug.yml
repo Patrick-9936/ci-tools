@@ -20,19 +20,17 @@ jobs:
           set -e
           python3 -m pip install --quiet --disable-pip-version-check patchright
           if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
-      - name: Check DNS and switch to public resolvers
+      - name: Map brunhild AAAA-only CF host to IPv4 edge
         run: |
-          echo "== before"; cat /etc/resolv.conf; (getent hosts brunhild.challenges.cloudflare.com || echo "before: noresolve")
-          (dig +short brunhild.challenges.cloudflare.com 2>/dev/null || nslookup brunhild.challenges.cloudflare.com 2>/dev/null || true)
-          sudo rm -f /etc/resolv.conf
-          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' | sudo tee /etc/resolv.conf
-          echo "== after"; (getent hosts brunhild.challenges.cloudflare.com || echo "after: noresolve")
+          echo "104.18.95.41 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
+          getent ahostsv4 brunhild.challenges.cloudflare.com || true
+          curl -sS -m 15 --resolve brunhild.challenges.cloudflare.com:443:104.18.95.41 https://brunhild.challenges.cloudflare.com/cdn-cgi/trace | head -20 || true
       - name: Debug CF page with console/network
         run: |
           set -e
           mkdir -p debug
           xvfb-run -a python3 - <<'PY'
-          import asyncio, tempfile, time
+          import asyncio, tempfile
           from patchright.async_api import async_playwright
           async def main():
               async with async_playwright() as p:
@@ -44,26 +42,28 @@ jobs:
                       args=["--no-sandbox","--disable-dev-shm-usage","--window-size=1366,900"],
                   )
                   page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-                  page.on("console", lambda m: print("CONSOLE", m.type, m.text[:400], flush=True))
-                  page.on("pageerror", lambda e: print("PAGEERROR", str(e)[:400], flush=True))
-                  page.on("requestfailed", lambda r: print("REQFAIL", r.url[:200], r.failure, flush=True))
+                  page.on("console", lambda m: print("CONSOLE", m.type, m.text[:300], flush=True))
+                  page.on("requestfailed", lambda r: print("REQFAIL", r.url[:160], r.failure, flush=True))
                   def on_resp(r):
                       if any(k in r.url for k in ["challenge", "cdn-cgi", "turnstile", "nullsusercontent"]):
-                          print("RESP", r.status, r.url[:160], flush=True)
+                          print("RESP", r.status, r.url[:140], flush=True)
                   page.on("response", on_resp)
+                  downloads = []
+                  page.on("download", lambda d: downloads.append(d))
                   await page.goto("https://dnull.xyz/latest_bs", wait_until="domcontentloaded", timeout=90000)
                   for i in range(10):
                       await page.wait_for_timeout(5000)
-                      print(f"T={i*5+5} title={await page.title()!r} url={page.url[:150]}", flush=True)
+                      print(f"T={i*5+5} title={await page.title()!r} url={page.url[:150]} downloads={len(downloads)}", flush=True)
+                      if downloads:
+                          d=downloads[-1]; print("DL", d.suggested_filename, flush=True); break
                       try:
                           txt = await page.locator("body").inner_text(timeout=1000)
-                          print("TXT", txt[:300].replace("\n"," | "), flush=True)
+                          print("TXT", txt[:250].replace("\n"," | "), flush=True)
                       except Exception as e:
                           print("TXTERR", str(e)[:100], flush=True)
-                  await page.screenshot(path="debug/shot4.png")
+                  await page.screenshot(path="debug/shot5.png")
                   cookies = await ctx.cookies()
                   print("COOKIES", [(c["name"], c["domain"], c["value"][:20]) for c in cookies], flush=True)
-                  print("FRAMES", [(f.url[:150]) for f in page.frames], flush=True)
                   await ctx.close()
           asyncio.run(main())
           PY
