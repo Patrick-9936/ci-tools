@@ -1,0 +1,198 @@
+name: null accept probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Checkout headless client 0.6.0
+        uses: actions/checkout@v4
+        with:
+          repository: Patrick-9936/nulls-headless-client
+          ref: main
+          path: client
+
+      - name: Get cleared cookies and download APK without Accept-Language
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python3 -m pip install --quiet --disable-pip-version-check websocket-client requests
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          python3 - <<'PY'
+          import json, os, subprocess, time, urllib.request, urllib.error, signal, tempfile, shutil, sys
+          import websocket, requests
+
+          CHROME = next((p for p in [r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"] if os.path.exists(p)), None)
+          if not CHROME:
+              raise RuntimeError("Chrome not found")
+          base = tempfile.mkdtemp(prefix="naccept-")
+          prof = os.path.join(base, "prof"); dl = os.path.join(base, "dl")
+          os.makedirs(os.path.join(prof, "Default"), exist_ok=True); os.makedirs(dl, exist_ok=True)
+          prefs = {"download":{"default_directory":dl,"prompt_for_download":False,"directory_upgrade":True},"safebrowsing":{"enabled":False,"enhanced":False},"profile":{"exit_type":"Normal","exited_cleanly":True}}
+          open(os.path.join(prof, "Default", "Preferences"), "w", encoding="utf-8").write(json.dumps(prefs))
+          port = 9229
+          args = [CHROME, f"--user-data-dir={prof}", f"--remote-debugging-port={port}", "--remote-allow-origins=*",
+                  "--no-first-run", "--no-default-browser-check", "--window-size=1366,768", "--lang=en-US",
+                  "--safebrowsing-disable-download-protection", "--safebrowsing-disable-auto-update",
+                  "--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble",
+                  "https://dnull.xyz/latest_bs"]
+          p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+          cookies = []
+          try:
+              ws = None
+              for i in range(60):
+                  time.sleep(2)
+                  files = os.listdir(dl)
+                  try:
+                      tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3))
+                  except Exception:
+                      tabs = []
+                  if files or tabs:
+                      print("t", i*2, "files", [(f, os.path.getsize(os.path.join(dl,f)) if os.path.exists(os.path.join(dl,f)) else 0) for f in files][:3], "tabs", [(t.get("title"), t.get("url")) for t in tabs[:2]], flush=True)
+                  if files:
+                      # give a moment for cookies to settle, then grab via CDP
+                      for t in tabs:
+                          if t.get("type") == "page":
+                              try:
+                                  ws = websocket.create_connection(t["webSocketDebuggerUrl"], timeout=5)
+                                  ws.send(json.dumps({"id": 1, "method": "Network.getAllCookies"}))
+                                  while True:
+                                      msg = json.loads(ws.recv())
+                                      if msg.get("id") == 1:
+                                          cookies = msg.get("result", {}).get("cookies", [])
+                                          break
+                                  break
+                              except Exception as e:
+                                  print("cdp err", str(e)[:120], flush=True)
+                      if cookies:
+                          break
+              print("cookies", [(c.get("domain"), c.get("name")) for c in cookies], flush=True)
+              if ws:
+                  try: ws.close()
+                  except Exception: pass
+          finally:
+              try: subprocess.run(["taskkill","/F","/T","/PID",str(p.pid)], capture_output=True, timeout=10)
+              except Exception: pass
+              try: p.kill()
+              except Exception: pass
+
+          if not cookies:
+              raise RuntimeError("no cookies captured")
+          # build cookie header per domain; send all cookies (Chrome cookies for nullsusercontent/dnull etc)
+          cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+          open("/tmp/cookies.txt", "w").write(cookie_hdr)
+          # Confirm we have a nullsusercontent/dnull cookie of interest
+          url = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+          headers = {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "Accept": "*/*",
+              "Cookie": cookie_hdr,
+              "Referer": "https://dnull.xyz/",
+          }
+          # NO Accept-Language header
+          print("downloading with headers", list(headers.keys()), flush=True)
+          req = urllib.request.Request(url, headers=headers)
+          try:
+              with urllib.request.urlopen(req, timeout=120) as r:
+                  print("http", r.status, r.headers.get("content-length"), r.headers.get("content-type"), flush=True)
+                  total = 0
+                  with open("out/apk.apk", "wb") as f:
+                      while True:
+                          b = r.read(1 << 20)
+                          if not b: break
+                          f.write(b); total += len(b)
+                          if total % (200 << 20) < (1 << 20):
+                              print("downloaded", total, flush=True)
+              print("done bytes", os.path.getsize("out/apk.apk"), flush=True)
+          except urllib.error.HTTPError as e:
+              print("HTTPERR", e.code, e.read()[:500], flush=True)
+              raise
+          # extract license
+          import struct, hashlib
+          apk = "out/apk.apk"
+          with open(apk, "rb") as f:
+              assert f.read(2) == b"PK"
+              f.seek(0,2); size=f.tell()
+              f.seek(max(0,size-65536)); tail=f.read()
+              i=tail.rfind(b"PK\x05\x06"); assert i>=0
+              cd=struct.unpack("<I", tail[i+16:i+20])[0]
+              if cd==0xffffffff:
+                  j=tail.rfind(b"PK\x06\x06"); cd=struct.unpack("<Q", tail[j+48:j+56])[0]
+              f.seek(cd-24); tr=f.read(24)
+              sb=struct.unpack("<Q", tr[:8])[0]; assert tr[8:24]==b"APK Sig Block 42"
+              off=cd-(sb+8)+8; end=cd-24; blob=None
+              while off<end:
+                  f.seek(off); hdr=f.read(12)
+                  plen=struct.unpack("<Q", hdr[:8])[0]; pid=struct.unpack("<I", hdr[8:12])[0]
+                  if pid==0x544e3713:
+                      f.seek(off+12); blob=f.read(plen-4); break
+                  off += 8 + plen
+              assert blob
+              l1=struct.unpack("<H", blob[56:58])[0]; l2=struct.unpack("<H", blob[58+l1:60+l1])[0]
+              assert len(blob)==60+l1+l2
+              open("out/license.bin","wb").write(blob)
+              print("licence", len(blob), "len1", l1, "len2", l2, "sha256", hashlib.sha256(blob).hexdigest(), flush=True)
+          shutil.rmtree(base, ignore_errors=True)
+          PY
+          ls -l out/
+
+      - name: Login from same runner IP with null-accept license
+        shell: bash
+        run: |
+          set -e
+          cd client
+          npm ci --no-audit --no-fund
+          mkdir -p accounts
+          NAME="Na$(date +%s)"
+          echo "NAME=$NAME"
+          set +e
+          node Program.js create-account --account accounts/runner.json --name "$NAME" --license-file ../out/license.bin --once --lang en > ../login.log 2>&1
+          rc=$?
+          set -e
+          echo "EXIT=$rc"
+          grep -E "license|licence|sent type|recv type|LoginFailed|LoginOk|Home|online|error|resp computed|created" ../login.log | tail -120 || true
+          echo "---- tail ----"
+          tail -40 ../login.log || true
+          # encrypt block for transfer to worker
+          python3 -m pip install --quiet --disable-pip-version-check cryptography
+          python3 - <<'PY'
+          import os, urllib.request
+          from cryptography.hazmat.primitives import serialization, hashes, padding
+          from cryptography.hazmat.primitives.asymmetric import padding as apadding
+          from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+          pub = urllib.request.urlopen("https://raw.githubusercontent.com/Patrick-9936/ci-tools/master/license-pool.pub.pem", timeout=30).read()
+          key = os.urandom(32); iv = os.urandom(16)
+          blob = open("../out/license.bin", "rb").read()
+          padder = padding.PKCS7(128).padder()
+          cbc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+          ct = cbc.update(padder.update(blob) + padder.finalize()) + cbc.finalize()
+          pkey = serialization.load_pem_public_key(pub)
+          kem = pkey.encrypt(iv + key, apadding.OAEP(mgf=apadding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+          open("../out/license.enc", "wb").write(kem + ct)
+          print("enc", os.path.getsize("../out/license.enc"))
+          PY
+          exit $rc
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: enc-null
+          path: out/license.enc
+          retention-days: 1
+          if-no-files-found: warn
