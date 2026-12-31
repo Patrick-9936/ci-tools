@@ -9,40 +9,83 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
-      - name: Probe proxy fetchers for range access
+      - name: Install xvfb
         run: |
           set -e
-          TARGET="https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
-          ENC=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$TARGET")
-          cat > urls.txt <<EOF
-          direct|$TARGET
-          anticensorship|https://anticensorship.nullsusercontent.com/nb_70.877_release_27b91f81.apk?allowUnsignedMods=1
-          dnull_path1|https://dnull.xyz/fpapk/nb_70.877_release_27b91f81.apk
-          dnull_path2|https://dnull.xyz/nb_70.877_release_27b91f81.apk
-          translate|https://tempweb-nullsusercontent-com.translate.goog/fpapk/nb_70.877_release_27b91f81.apk?_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en
-          allorigins|https://api.allorigins.win/raw?url=$ENC
-          codetabs|https://api.codetabs.com/v1/proxy?quest=$TARGET
-          corsproxy_io|https://corsproxy.io/?url=$ENC
-          isomorphic|https://cors.isomorphic-git.org/$TARGET
-          thingproxy|https://thingproxy.freeboard.io/fetch/$TARGET
-          cors_lol|https://api.cors.lol/?url=$ENC
-          cors_sh|https://proxy.cors.sh/$TARGET
-          corsworkers|https://test.cors.workers.dev/?$TARGET
-          yacdn|https://yacdn.org/proxy/$TARGET
-          jina|https://r.jina.ai/http://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk
-          EOF
-          while IFS='|' read -r name url; do
-            [ -n "$name" ] || continue
-            out=$(curl -sS -m 15 --connect-timeout 5 -r 0-1023 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" -D /tmp/h.txt -o /tmp/b.bin -w '%{http_code} %{size_download} %{content_type}' "$url" 2>/tmp/e.txt || true)
-            echo "== $name RESULT: $out ERR: $(head -c 120 /tmp/e.txt)"
-            grep -iE "^(HTTP/|content-range|content-length|content-type|location|cf-mitigated)" /tmp/h.txt | head -n 8 || true
-            head -c 24 /tmp/b.bin 2>/dev/null | od -An -tc | head -n 2 || true
-          done < urls.txt
-      - name: Check alternate dnull endpoints
+          if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
+          echo "104.18.16.146 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
+      - name: Scan proxies and test browser through alive ones
         run: |
-          for p in /robots.txt /latest_bs /latest /api/latest_bs /fpapk/; do
-            echo "== $p"
-            curl -sS -m 15 -A "Mozilla/5.0" -D - -o /dev/null "https://dnull.xyz$p" | head -n 12 || true
-          done
+          set -e
+          mkdir -p debug
+          curl -sSL -m 30 -o proxies.txt "https://raw.githubusercontent.com/Patrick-9936/nulls-proxy-farm/data/out/proxies.txt" || true
+          xvfb-run -a -s "-screen 0 1920x1080x24" python3 - <<'PY'
+          import concurrent.futures, os, random, signal, subprocess, time
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+          lines = [x.strip() for x in open("proxies.txt") if x.strip()]
+          random.Random(999).shuffle(lines)
+          print("TOTAL", len(lines), flush=True)
+          def check(proxy):
+              cmd = ["curl","-sS","-m","5","--connect-timeout","3","-x",proxy,"-A",UA,
+                     "-H","Range: bytes=0-1023","-o","/dev/null","-w","%{http_code} %{size_download} %{time_total}",URL]
+              try:
+                  r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+                  out = r.stdout.strip()
+                  return proxy, out
+              except Exception:
+                  return proxy, "000 0 0"
+          alive = []
+          counts = {}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=60) as ex:
+              for proxy, out in ex.map(check, lines):
+                  st = out.split()[0] if out else "000"
+                  counts[st] = counts.get(st, 0) + 1
+                  parts = out.split()
+                  if st == "403" and len(parts) >= 2 and 1000 <= int(float(parts[1])) <= 20000:
+                      alive.append((float(parts[2]) if len(parts)>2 else 9, proxy))
+          alive.sort()
+          print("COUNTS", counts, "ALIVE403", len(alive), flush=True)
+          print("ALIVE_TOP", alive[:25], flush=True)
+          cands = [p for _, p in alive[:16]]
+          def test_proxy(proxy):
+              tag = str(abs(hash(proxy)) % 100000)
+              prof = os.path.abspath(f"prof-{tag}"); dl = os.path.abspath(f"dl-{tag}")
+              subprocess.run(["rm","-rf",prof,dl]); os.makedirs(prof + "/Default", exist_ok=True); os.makedirs(dl, exist_ok=True)
+              with open(prof + "/Default/Preferences","w") as f:
+                  f.write('{"download":{"default_directory":"%s","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}' % dl)
+              args = ["google-chrome", f"--user-data-dir={prof}", "--no-first-run", "--no-default-browser-check",
+                      "--window-size=1366,768", "--lang=en-US", f"--proxy-server={proxy}", URL]
+              logf = open(f"debug/chrome-{tag}.log","w")
+              p = subprocess.Popen(args, stdout=logf, stderr=logf, start_new_session=True)
+              passed = False
+              try:
+                  for i in range(6):
+                      time.sleep(2)
+                      files = os.listdir(dl)
+                      if files:
+                          passed = True; break
+              finally:
+                  try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                  except Exception: pass
+                  time.sleep(0.5)
+                  try: os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                  except Exception: pass
+                  logf.close()
+              try:
+                  subprocess.run(["rm","-rf",prof,dl], timeout=10)
+              except Exception: pass
+              return proxy, passed
+          # batches of 2
+          for i in range(0, len(cands), 2):
+              batch = cands[i:i+2]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                  res = list(ex.map(test_proxy, batch))
+              print("BROWSER_BATCH", i, res, flush=True)
+              if any(ok for _, ok in res):
+                  print("FOUND_WORKING", [p for p, ok in res if ok], flush=True)
+                  break
+          print("DONE", flush=True)
+          PY
