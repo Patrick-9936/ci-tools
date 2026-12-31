@@ -1,0 +1,186 @@
+name: proxy download probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      proxies:
+        description: comma separated proxy URLs
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Checkout headless client 0.6.0
+        uses: actions/checkout@v4
+        with:
+          repository: Patrick-9936/nulls-headless-client
+          ref: main
+          path: client
+
+      - name: Try proxies with Chrome and download APK
+        shell: bash
+        env:
+          PROXIES: ${{ inputs.proxies }}
+        run: |
+          set -e
+          mkdir -p out
+          python3 - <<'PY'
+          import json, os, subprocess, time, tempfile, shutil, sys, struct, hashlib
+          CHROME = next((p for p in [r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"] if os.path.exists(p)), None)
+          if not CHROME:
+              raise RuntimeError("Chrome not found")
+          proxies = [p.strip() for p in os.environ.get("PROXIES", "").split(",") if p.strip()]
+          print("candidates", len(proxies), flush=True)
+          chosen = None
+          for idx, proxy in enumerate(proxies):
+              print("=== TRY", idx, proxy, flush=True)
+              base = tempfile.mkdtemp(prefix="pdl-")
+              prof = os.path.join(base, "prof"); dl = os.path.join(base, "dl")
+              os.makedirs(os.path.join(prof, "Default"), exist_ok=True); os.makedirs(dl, exist_ok=True)
+              prefs = {"download":{"default_directory":dl,"prompt_for_download":False,"directory_upgrade":True},"safebrowsing":{"enabled":False,"enhanced":False},"profile":{"exit_type":"Normal","exited_cleanly":True}}
+              open(os.path.join(prof, "Default", "Preferences"), "w", encoding="utf-8").write(json.dumps(prefs))
+              args = [CHROME, f"--user-data-dir={prof}", f"--proxy-server={proxy}",
+                      "--no-first-run", "--no-default-browser-check", "--window-size=1366,768", "--lang=en-US",
+                      "--safebrowsing-disable-download-protection", "--safebrowsing-disable-auto-update",
+                      "--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble",
+                      "https://dnull.xyz/latest_bs"]
+              p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+              ok = False
+              try:
+                  started = False
+                  last_size = -1
+                  last_grow = time.time()
+                  start_time = time.time()
+                  completed = False
+                  while time.time() - start_time < 480:
+                      time.sleep(3)
+                      files = os.listdir(dl)
+                      sizes = []
+                      for f in files:
+                          try: sizes.append((f, os.path.getsize(os.path.join(dl, f))))
+                          except OSError: pass
+                      total = sum(s for f, s in sizes if f.endswith(".apk") or f.endswith(".crdownload"))
+                      if sizes and not started:
+                          started = True
+                          print("download started", sizes[:2], "t=", round(time.time()-start_time,1), flush=True)
+                      if started:
+                          if total != last_size:
+                              last_size = total; last_grow = time.time()
+                          if int((time.time()-start_time)) % 15 < 3:
+                              print("t=", int(time.time()-start_time), "size=", total, flush=True)
+                          apks = [f for f in files if f.endswith(".apk")]
+                          crds = [f for f in files if f.endswith(".crdownload")]
+                          if apks and not crds:
+                              if os.path.getsize(os.path.join(dl, apks[0])) > 1000000000:
+                                  completed = True
+                                  break
+                          if time.time() - last_grow > 45:
+                              print("stalled, abort", proxy, flush=True)
+                              break
+                      elif time.time() - start_time > 45:
+                          print("no download (challenge/timeout), abort", proxy, flush=True)
+                          break
+                  if completed:
+                      apks = [f for f in os.listdir(dl) if f.endswith(".apk")]
+                      src = os.path.join(dl, apks[0])
+                      shutil.copyfile(src, "out/apk.apk")
+                      chosen = proxy
+                      print("DOWNLOAD_COMPLETE", proxy, os.path.getsize("out/apk.apk"), flush=True)
+                      break
+              finally:
+                  try: subprocess.run(["taskkill","/F","/T","/PID",str(p.pid)], capture_output=True, timeout=10)
+                  except Exception: pass
+                  try: p.kill()
+                  except Exception: pass
+                  shutil.rmtree(base, ignore_errors=True)
+          if not chosen:
+              raise RuntimeError("no proxy succeeded")
+          open("out/proxy.txt", "w").write(chosen)
+          # extract license
+          apk = "out/apk.apk"
+          with open(apk, "rb") as f:
+              assert f.read(2) == b"PK"
+              f.seek(0,2); size=f.tell()
+              f.seek(max(0,size-65536)); tail=f.read()
+              i=tail.rfind(b"PK\x05\x06"); assert i>=0
+              cd=struct.unpack("<I", tail[i+16:i+20])[0]
+              if cd==0xffffffff:
+                  j=tail.rfind(b"PK\x06\x06"); cd=struct.unpack("<Q", tail[j+48:j+56])[0]
+              f.seek(cd-24); tr=f.read(24)
+              sb=struct.unpack("<Q", tr[:8])[0]; assert tr[8:24]==b"APK Sig Block 42"
+              off=cd-(sb+8)+8; end=cd-24; blob=None
+              while off<end:
+                  f.seek(off); hdr=f.read(12)
+                  plen=struct.unpack("<Q", hdr[:8])[0]; pid=struct.unpack("<I", hdr[8:12])[0]
+                  if pid==0x544e3713:
+                      f.seek(off+12); blob=f.read(plen-4); break
+                  off += 8 + plen
+              assert blob
+              l1=struct.unpack("<H", blob[56:58])[0]; l2=struct.unpack("<H", blob[58+l1:60+l1])[0]
+              assert len(blob)==60+l1+l2
+              open("out/license.bin","wb").write(blob)
+              print("licence", len(blob), "len1", l1, "len2", l2, "sha256", hashlib.sha256(blob).hexdigest(), flush=True)
+          PY
+          cat out/proxy.txt
+          ls -l out/
+
+      - name: Login through same proxy with fresh license
+        shell: bash
+        run: |
+          set -e
+          PROXY=$(cat out/proxy.txt)
+          echo "PROXY=$PROXY"
+          cd client
+          npm ci --no-audit --no-fund
+          mkdir -p accounts
+          NAME="Px$(date +%s)"
+          echo "NAME=$NAME"
+          set +e
+          node Program.js create-account --account accounts/runner.json --name "$NAME" --license-file ../out/license.bin --proxy "$PROXY" --once --lang en > ../login.log 2>&1
+          rc=$?
+          set -e
+          echo "EXIT=$rc"
+          grep -E "license|licence|sent type|recv type|LoginFailed|LoginOk|Home|online|error|resp computed|created|proxy" ../login.log | tail -120 || true
+          echo "---- tail ----"
+          tail -40 ../login.log || true
+          python3 -m pip install --quiet --disable-pip-version-check cryptography
+          python3 - <<'PY'
+          import os, urllib.request
+          from cryptography.hazmat.primitives import serialization, hashes, padding
+          from cryptography.hazmat.primitives.asymmetric import padding as apadding
+          from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+          pub = urllib.request.urlopen("https://raw.githubusercontent.com/Patrick-9936/ci-tools/master/license-pool.pub.pem", timeout=30).read()
+          key = os.urandom(32); iv = os.urandom(16)
+          blob = open("../out/license.bin", "rb").read()
+          padder = padding.PKCS7(128).padder()
+          cbc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+          ct = cbc.update(padder.update(blob) + padder.finalize()) + cbc.finalize()
+          pkey = serialization.load_pem_public_key(pub)
+          kem = pkey.encrypt(iv + key, apadding.OAEP(mgf=apadding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+          open("../out/license.enc", "wb").write(kem + ct)
+          print("enc", os.path.getsize("../out/license.enc"))
+          PY
+          exit $rc
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: enc-proxy
+          path: out/license.enc
+          retention-days: 1
+          if-no-files-found: warn
