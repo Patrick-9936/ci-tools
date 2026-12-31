@@ -9,61 +9,53 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - name: Install xvfb xdotool
         run: |
           set -e
           sudo apt-get update -qq
           sudo apt-get install -y -qq xvfb xdotool imagemagick
-      - name: Test via usque WARP without hosts override
+      - name: Test nowsecure and anticensorship with raw chrome
         run: |
           set -e
-          mkdir -p wp debug
-          cd wp
-          curl -sSL -m 60 -o usque.zip "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip"
-          unzip -o -q usque.zip
-          chmod +x usque
-          printf 'y\n' | ./usque register -n runner >/dev/null 2>&1
-          (./usque l4-socks -b 127.0.0.1 -p 1081 > usque-l4.log 2>&1 &)
-          (./usque socks -b 127.0.0.1 -p 1080 > usque-quic.log 2>&1 &)
-          sleep 6
-          cd ..
+          mkdir -p debug
           xvfb-run -a -s "-screen 0 1920x1080x24" python3 - <<'PY'
           import os, signal, subprocess, time
-          def make_prefs(dl):
-              os.makedirs("prof/Default", exist_ok=True)
-              with open("prof/Default/Preferences","w") as f:
-                  f.write('{"download":{"default_directory":"%s","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}' % dl)
           def titles():
               try:
                   r = subprocess.run(["xdotool","search","--name","Google Chrome","getwindowname","%@"], capture_output=True, text=True, timeout=5)
                   return r.stdout.strip().replace("\n","|")
               except Exception as e:
                   return "ERR "+str(e)[:60]
-          for port in [1081, 1080]:
-              print("===== WARP PROXY", port, flush=True)
-              subprocess.run(["rm","-rf","prof","dl"]); os.makedirs("dl", exist_ok=True)
-              make_prefs(os.path.abspath("dl"))
+          tests = [
+              ("nowsecure", "https://nowsecure.nl/"),
+              ("anticensorship", "https://anticensorship.nullsusercontent.com/nb_70.877_release_27b91f81.apk?allowUnsignedMods=1"),
+          ]
+          for name, url in tests:
+              print("===== SITE", name, flush=True)
+              subprocess.run(["rm","-rf","prof"]); os.makedirs("prof/Default", exist_ok=True)
+              with open("prof/Default/Preferences","w") as f:
+                  f.write('{"download":{"default_directory":"%s","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}' % os.path.abspath("dl"))
+              os.makedirs("dl", exist_ok=True)
               args = ["google-chrome", f"--user-data-dir={os.path.abspath('prof')}",
                       "--no-first-run","--no-default-browser-check","--window-size=1366,768",
-                      "--window-position=40,40","--lang=en-US",
-                      f"--proxy-server=socks5://127.0.0.1:{port}",
-                      "https://dnull.xyz/latest_bs"]
-              logf = open(f"debug/chrome-{port}.log","w")
+                      "--window-position=40,40","--lang=en-US", url]
+              logf = open(f"debug/chrome-{name}.log","w")
               p = subprocess.Popen(args, stdout=logf, stderr=logf, start_new_session=True)
               try:
-                  for i in range(12):
+                  for i in range(9):
                       time.sleep(4)
                       for x,y in [(300,300),(520,380),(700,450)]:
                           subprocess.run(["xdotool","mousemove",str(x),str(y)], capture_output=True)
                           time.sleep(0.15)
                       tt = titles(); dl = [(f, os.path.getsize(os.path.join("dl", f))) for f in os.listdir("dl")]
                       print(f"T={(i+1)*4} title={tt!r} dl={dl}", flush=True)
-                      if dl: break
-                      if tt and ("Just a moment" not in tt) and ("Chrome" in tt) and i >= 2:
-                          print("TITLE_CHANGED", tt, flush=True); break
-                  subprocess.run(["import","-window","root",f"debug/shot-{port}.png"], capture_output=True)
+                      if dl:
+                          print("DOWNLOAD_STARTED", flush=True); break
+                      if tt and "Just a moment" not in tt and "Untitled" not in tt and "Google Chrome" in tt:
+                          print("TITLE_OK", tt, flush=True); break
+                  subprocess.run(["import","-window","root",f"debug/shot-{name}.png"], capture_output=True)
               finally:
                   try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
                   except Exception: pass
@@ -73,7 +65,6 @@ jobs:
                   logf.close()
           print("DONE", flush=True)
           PY
-          echo "== usque logs"; tail -n 4 wp/usque-l4.log; tail -n 4 wp/usque-quic.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
