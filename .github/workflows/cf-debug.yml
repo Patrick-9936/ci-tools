@@ -7,7 +7,54 @@ permissions:
   contents: read
 
 jobs:
-  probe:
+  rawchrome:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install xvfb xdotool
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xdotool imagemagick
+          echo "104.18.16.146 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
+      - name: Raw Chrome with proper screen and human mouse
+        run: |
+          set -e
+          mkdir -p debug
+          for site in tempweb nowsecure; do
+            echo "===== SITE $site"
+            rm -rf prof dl; mkdir -p prof/Default dl
+            cat > prof/Default/Preferences <<'JSON'
+          {"download":{"default_directory":"REPL_DL","prompt_for_download":false,"directory_upgrade":true},"safebrowsing":{"enabled":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}
+          JSON
+            sed -i "s#REPL_DL#$PWD/dl#" prof/Default/Preferences
+            if [ "$site" = tempweb ]; then URL="https://dnull.xyz/latest_bs"; else URL="https://nowsecure.nl/"; fi
+            xvfb-run -a -s "-screen 0 1920x1080x24" bash -c '
+          URL="$1"
+          google-chrome --user-data-dir="'$PWD'/prof" --no-first-run --no-default-browser-check \
+            --window-size=1366,768 --window-position=40,40 --lang=en-US "$URL" >debug/chrome-'$site'.log 2>&1 &
+          CPID=$!
+          for i in $(seq 1 8); do
+            sleep 3
+            xdotool mousemove 500 400 sleep 0.2 mousemove 620 460 sleep 0.2 mousemove 700 500 2>/dev/null || true
+            WT=$(xdotool search --name "Google Chrome" getwindowname %@ 2>/dev/null | tr "\n" "|" || true)
+            FILES=$(ls -la dl 2>/dev/null | tail -n +2 | tr "\n" " " || true)
+            echo "T=$((i*3)) titles=$WT files=$FILES"
+            if ls dl/*.apk dl/*.crdownload >/dev/null 2>&1; then echo "DOWNLOAD_STARTED"; break; fi
+            case "$WT" in *"Just a moment"*|*"Performing security"*|*"Verifying you are human"*) ;; *) [ -n "$WT" ] && break ;; esac
+          done
+          import -window root debug/'$site'.png 2>/dev/null || true
+          kill $CPID 2>/dev/null || true; sleep 1; pkill -f "user-data-dir=" 2>/dev/null || true
+          ' _ "$URL"
+          ls -la dl || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw-debug
+          path: debug/
+          retention-days: 1
+  camoufox:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -16,17 +63,19 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install Camoufox + xvfb
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -e
           python3 -m pip install --quiet --disable-pip-version-check "camoufox[geoip]"
           python3 -m camoufox fetch
           if ! command -v xvfb-run >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; fi
           echo "104.18.16.146 brunhild.challenges.cloudflare.com" | sudo tee -a /etc/hosts
-      - name: Test Camoufox on CF challenge
+      - name: Test Camoufox
         run: |
           set -e
           mkdir -p debug
-          xvfb-run -a python3 - <<'PY'
+          xvfb-run -a -s "-screen 0 1920x1080x24" python3 - <<'PY'
           import asyncio, subprocess
           from camoufox.async_api import AsyncCamoufox
           async def main():
@@ -45,7 +94,7 @@ jobs:
                           txt = await page.locator("body").inner_text(timeout=1000)
                       except Exception as e:
                           title, txt = "ERR", str(e)[:100]
-                      print(f"T={(i+1)*3} title={title!r} url={page.url[:110]} downloads={len(downloads)} txt={txt[:120]!r}", flush=True)
+                      print(f"T={(i+1)*3} title={title!r} url={page.url[:110]} dl={len(downloads)} txt={txt[:120]!r}", flush=True)
                       if title and "just a moment" not in title.lower():
                           passed = True; break
                       if downloads:
@@ -53,26 +102,19 @@ jobs:
                       await page.wait_for_timeout(3000)
                   cookies = await page.context.cookies()
                   print("PASSED", passed, "COOKIES", [(c["name"], c["domain"]) for c in cookies], flush=True)
-                  # try curl range directly with cookies
                   ck = [c for c in cookies if "nullsusercontent" in c["domain"] or "cloudflare" in c["domain"]]
                   ck_hdr = "; ".join(f"{c['name']}={c['value']}" for c in ck)
                   ua = await page.evaluate("navigator.userAgent")
-                  print("UA", ua, flush=True)
                   url = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
                   r = subprocess.run(["curl","-sS","-m","30","-A",ua,"-H",f"Cookie: {ck_hdr}","-H","Range: bytes=0-1023","-D","-","-o","debug/chunk.bin",url], capture_output=True, text=True)
                   print("CURL_OUT", r.stdout[:1200].replace("\r",""), "ERR", r.stderr[:150], flush=True)
-                  if downloads:
-                      d = downloads[-1]
-                      print("DL", d.suggested_filename, flush=True)
-                  try:
-                      await page.screenshot(path="debug/camoufox.png")
-                  except Exception: pass
+                  await page.screenshot(path="debug/camoufox.png")
           asyncio.run(main())
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: cf-debug-art
+          name: camoufox-debug
           path: debug/
           retention-days: 1
           if-no-files-found: warn
