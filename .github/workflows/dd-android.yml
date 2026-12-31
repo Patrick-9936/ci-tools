@@ -1,0 +1,164 @@
+name: dd android probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Chrome Android emulation via CDP
+        shell: bash
+        run: |
+          set -e
+          mkdir -p out
+          python3 -m pip install --quiet --disable-pip-version-check websocket-client
+          python3 - <<'PY'
+          import json, os, subprocess, time, urllib.request, tempfile, struct, hashlib, sys, re
+          import websocket
+          CHROME = next((p for p in [r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"] if os.path.exists(p)), None)
+          if not CHROME: raise RuntimeError("Chrome not found")
+          def log(*a): print(*a, flush=True)
+          base=tempfile.mkdtemp(prefix="andd-"); prof=os.path.join(base,"prof"); dl=os.path.join(base,"dl")
+          os.makedirs(os.path.join(prof,"Default"),exist_ok=True); os.makedirs(dl,exist_ok=True)
+          prefs={"download":{"default_directory":dl,"prompt_for_download":False,"directory_upgrade":True},
+                 "safebrowsing":{"enabled":False,"enhanced":False},
+                 "profile":{"exit_type":"Normal","exited_cleanly":True}}
+          open(os.path.join(prof,"Default","Preferences"),"w",encoding="utf-8").write(json.dumps(prefs))
+          port=9231
+          args=[CHROME,"--user-data-dir="+prof,"--remote-debugging-port="+str(port),"--remote-allow-origins=*",
+                "--no-first-run","--no-default-browser-check","--window-size=412,915","--lang=ru",
+                "--safebrowsing-disable-download-protection","--safebrowsing-disable-auto-update",
+                "--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble","about:blank"]
+          p=subprocess.Popen(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+          try:
+              ver=None; tabs=None
+              for _ in range(40):
+                  time.sleep(1)
+                  try:
+                      ver=json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version",timeout=3))
+                      tabs=json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list",timeout=3))
+                      if ver and tabs: break
+                  except Exception: pass
+              if not tabs: raise RuntimeError("no CDP")
+              bv=ver.get("Browser","Chrome/140.0.0.0")
+              m=re.search(r"Chrome/(\d+)(?:\.(\d+)\.(\d+)\.(\d+))?",bv)
+              major=m.group(1) if m else "140"; full=m.group(0).split("/",1)[1] if m else major+".0.0.0"
+              log("CHROME_VERSION",bv,"major",major,"full",full)
+              tab=next(t for t in tabs if t.get("type")=="page")
+              ws=websocket.create_connection(tab["webSocketDebuggerUrl"],timeout=20)
+              cid=[0]
+              def cmd(method,params=None):
+                  cid[0]+=1; myid=cid[0]
+                  ws.send(json.dumps({"id":myid,"method":method,"params":params or {}}))
+                  while True:
+                      msg=json.loads(ws.recv())
+                      if msg.get("id")==myid: return msg
+              ua=f"Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Mobile Safari/537.36"
+              acc_lang="ru-KZ,ru-RU;q=0.9,ru;q=0.8,en-US;q=0.7,en;q=0.6"
+              cmd("Page.enable"); cmd("Network.enable"); cmd("Runtime.enable")
+              r=cmd("Emulation.setUserAgentOverride",{
+                  "userAgent":ua,"acceptLanguage":acc_lang,"platform":"Linux armv8l",
+                  "userAgentMetadata":{
+                      "brands":[{"brand":"Google Chrome","version":major},{"brand":"Chromium","version":major},{"brand":"Not?A_Brand","version":"99"}],
+                      "fullVersionList":[{"brand":"Google Chrome","version":full},{"brand":"Chromium","version":full},{"brand":"Not?A_Brand","version":"99.0.0.0"}],
+                      "fullVersion":full,"platform":"Android","platformVersion":"10","architecture":"",
+                      "model":"K","mobile":True,"bitness":"","wow64":False
+                  }})
+              log("UA_OVERRIDE",r)
+              cmd("Emulation.setTouchEmulationEnabled",{"enabled":True,"maxTouchPoints":5})
+              cmd("Emulation.setDeviceMetricsOverride",{"width":412,"height":915,"deviceScaleFactor":2.625,"mobile":True})
+              try: cmd("Emulation.setLocaleOverride",{"locale":"ru-KZ"})
+              except Exception as e: log("locale err",str(e)[:80])
+              nav=cmd("Page.navigate",{"url":"https://dnull.xyz/latest_bs"})
+              log("NAV",nav)
+              deadline=time.time()+600; started=False; last=-1; grow=0; lastlog=-999
+              t0=time.time()
+              while time.time()<deadline:
+                  time.sleep(4); now=time.time(); el=now-t0
+                  files=[]
+                  for fn in os.listdir(dl):
+                      try: files.append((fn,os.path.getsize(os.path.join(dl,fn))))
+                      except OSError: pass
+                  apks=[(f,s) for f,s in files if f.endswith(".apk")]; crds=[(f,s) for f,s in files if f.endswith(".crdownload")]
+                  total=sum(s for _,s in apks+crds)
+                  if files and not started:
+                      started=True; last=total; grow=now; log("DL_START t=%.0f files=%s"%(el,files[:2]))
+                  if started:
+                      if total!=last: last=total; grow=now
+                      if el-lastlog>=20: lastlog=el; log("DL t=%.0f size=%d"%(el,total))
+                      if apks and not crds:
+                          log("DL_END t=%.0f files=%s"%(el,apks[:1])); break
+                      if now-grow>90: log("STALLED"); break
+                  else:
+                      if el-lastlog>=30:
+                          lastlog=el
+                          try:
+                              info=cmd("Runtime.evaluate",{"expression":"JSON.stringify({t:document.title,u:location.href,ua:navigator.userAgent,p:navigator.platform,l:navigator.languages})","returnByValue":True})
+                              v=info.get("result",{}).get("result",{}).get("value")
+                              log("PAGE",str(v).encode("ascii","replace").decode())
+                          except Exception as e: log("eval err",str(e)[:100])
+                      if el>480: log("NO_START 480s"); break
+              apks=[f for f in os.listdir(dl) if f.endswith(".apk")]
+              if not apks or any(f.endswith(".crdownload") for f in os.listdir(dl)):
+                  raise RuntimeError("no apk downloaded")
+              apk=os.path.join(dl,apks[0]); log("DOWNLOADED",os.path.getsize(apk))
+              with open(apk,"rb") as f:
+                  f.seek(0,2); size=f.tell(); f.seek(max(0,size-65536)); tail=f.read()
+                  i=tail.rfind(b"PK\x05\x06"); assert i>=0
+                  cd=struct.unpack("<I",tail[i+16:i+20])[0]
+                  if cd==0xffffffff:
+                      j=tail.rfind(b"PK\x06\x06"); cd=struct.unpack("<Q",tail[j+48:j+56])[0]
+                  f.seek(cd-24); tr=f.read(24); sb=struct.unpack("<Q",tr[:8])[0]; assert tr[8:24]==b"APK Sig Block 42"
+                  off=cd-(sb+8)+8; end=cd-24; blob=None
+                  while off<end:
+                      f.seek(off); hdr=f.read(12); plen=struct.unpack("<Q",hdr[:8])[0]; pid=struct.unpack("<I",hdr[8:12])[0]
+                      if pid==0x544e3713:
+                          f.seek(off+12); blob=f.read(plen-4); break
+                      off+=8+plen
+                  assert blob and len(blob)>=58
+                  l1=struct.unpack("<H",blob[56:58])[0]; l2=struct.unpack("<H",blob[58+l1:60+l1])[0]
+                  assert len(blob)==60+l1+l2
+                  open("out/license.bin","wb").write(blob)
+                  log("LICENCE len=%d l1=%d l2=%d sha256=%s"%(len(blob),l1,l2,hashlib.sha256(blob).hexdigest()))
+          finally:
+              try: subprocess.run(["taskkill","/F","/T","/PID",str(p.pid)],capture_output=True,timeout=15)
+              except Exception: pass
+          PY
+      - name: Encrypt
+        if: always()
+        shell: bash
+        run: |
+          set -e
+          cd out
+          if [ ! -f license.bin ]; then echo "ok=0" > result.txt; exit 0; fi
+          python3 -m pip install --quiet --disable-pip-version-check cryptography
+          python3 - <<'PY'
+          import os, urllib.request
+          from cryptography.hazmat.primitives import serialization, hashes, padding
+          from cryptography.hazmat.primitives.asymmetric import padding as apadding
+          from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+          pub=urllib.request.urlopen("https://raw.githubusercontent.com/Patrick-9936/ci-tools/master/license-pool.pub.pem",timeout=30).read()
+          key=os.urandom(32); iv=os.urandom(16); blob=open("license.bin","rb").read()
+          padder=padding.PKCS7(128).padder(); cbc=Cipher(algorithms.AES(key),modes.CBC(iv)).encryptor()
+          ct=cbc.update(padder.update(blob)+padder.finalize())+cbc.finalize()
+          pkey=serialization.load_pem_public_key(pub)
+          kem=pkey.encrypt(iv+key, apadding.OAEP(mgf=apadding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          open("license.enc","wb").write(kem+ct); open("result.txt","w").write("ok=1\n")
+          open("license.b64","wb").write(__import__("base64").b64encode(blob))
+          os.remove("license.bin")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dd-android
+          path: out/
+          retention-days: 1
+          if-no-files-found: warn
