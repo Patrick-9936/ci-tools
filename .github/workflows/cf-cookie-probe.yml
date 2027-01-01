@@ -10,7 +10,7 @@ on:
       wait_secs:
         description: max wait for CF clearance
         required: false
-        default: "240"
+        default: "180"
 
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: python3 -m pip install --quiet --disable-pip-version-check websocket-client
 
-      - name: Probe CF cookie and Range fetch via CDP
+      - name: Probe CF cookie and range download
         shell: bash
         env:
           PROXY: ${{ inputs.proxy }}
@@ -38,7 +38,7 @@ jobs:
           set -e
           mkdir -p out
           python3 - <<'PY'
-          import json, os, shutil, subprocess, tempfile, time, urllib.request, struct, hashlib, base64
+          import json, os, shutil, subprocess, tempfile, time, urllib.request, struct, hashlib, base64, glob
           import websocket
 
           CHROME = next((p for p in [
@@ -48,7 +48,7 @@ jobs:
           if not CHROME:
               raise RuntimeError("Chrome not found")
           proxy = os.environ["PROXY"].strip()
-          wait_secs = int(os.environ.get("WAIT_SECS", "240"))
+          wait_secs = int(os.environ.get("WAIT_SECS", "180"))
           APK_URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
           START_URL = "https://dnull.xyz/latest_bs"
 
@@ -128,6 +128,15 @@ jobs:
               except Exception:
                   pass
 
+          def dl_files():
+              out = []
+              try:
+                  for f in os.listdir(dl):
+                      try: out.append((f, os.path.getsize(os.path.join(dl, f))))
+                      except OSError: pass
+              except Exception: pass
+              return out
+
           cookies = []
           ua = ""
           href = ""
@@ -139,14 +148,10 @@ jobs:
               el = time.time() - t0
               cookies, ua, href, _ = get_state()
               cf = [c for c in cookies if c.get("name") == "cf_clearance" and "nullsusercontent" in (c.get("domain") or "")]
-              files = []
-              try:
-                  files = [(f, os.path.getsize(os.path.join(dl, f))) for f in os.listdir(dl)]
-              except Exception:
-                  pass
+              files = dl_files()
               if el - last >= 10:
                   last = el
-                  log("t=%.0f href=%s cf=%s files=%s" % (el, href[:100], bool(cf), files[:2]))
+                  log("t=%.0f href=%s cf=%s files=%s" % (el, href[:110], bool(cf), files[:2]))
               if cf:
                   found = True
                   log("CF_CLEARANCE_FOUND t=%.0f domain=%s" % (el, cf[0].get("domain")))
@@ -157,66 +162,87 @@ jobs:
               shutil.rmtree(base, ignore_errors=True)
               raise SystemExit(1)
 
-          # wait briefly for challenge redirect to settle, then check page state
-          time.sleep(3)
-          cookies2, ua2, href2, _ = get_state()
-          log("POST_CF href=%s cookies=%s" % (href2[:160], [c.get("name") for c in cookies2]))
-          ws_url, _t = page_ws()
-          log("PAGE_WS=%s" % ws_url[:80] if ws_url else "NONE")
-          c = CDP(ws_url)
-
-          # navigate same-origin root so fetch is same-origin
-          log("NAV to tempweb root")
-          rnav = c.call("Page.navigate", {"url": "https://tempweb.nullsusercontent.com/"}, timeout=25)
-          log("NAV_RESULT=%r" % (str(rnav)[:300],))
-          time.sleep(4)
-          try: c.close()
-          except Exception: pass
-          cookies3, ua3, href3, _ = get_state()
-          log("AFTER_NAV href=%s cookies=%s" % (href3[:160], [c.get("name") for c in cookies3]))
+          time.sleep(2)
+          cookies, ua, href, _ = get_state()
+          log("COOKIES_FULL=%s" % json.dumps([{k: c.get(k) for k in ("name", "domain", "path", "secure", "httpOnly", "sameSite", "session")} for c in cookies]))
+          log("UA=%s HREF=%s FILES=%s" % (ua, href[:160], dl_files()[:3]))
           ws_url, _t = page_ws()
           c = CDP(ws_url)
 
-          def fetch_range(rng):
+          # test 1: JS fetch Range
+          def js_fetch(rng):
               js = """(async()=>{try{
-                const ctl=new AbortController(); setTimeout(()=>ctl.abort(),15000);
-                const r=await fetch(%s,{headers:{Range:%s},cache:'no-store',signal:ctl.signal});
-                const st=r.status, cr=r.headers.get('content-range'), cl=r.headers.get('content-length');
-                if(st!==206){try{await r.body.cancel();}catch(e){} return JSON.stringify({status:st,cr:cr,cl:cl,err:'not206'});}
+                const ctl=new AbortController(); setTimeout(()=>ctl.abort(),12000);
+                const r=await fetch(%s,{headers:{%s},cache:'no-store',signal:ctl.signal});
+                const st=r.status, cr=r.headers.get('content-range'), cfm=r.headers.get('cf-mitigated'), ct=r.headers.get('content-type');
+                if(st!==206){
+                  let txt=''; try{txt=(await r.text()).slice(0,250);}catch(e){}
+                  return JSON.stringify({status:st,cr:cr,cfm:cfm,ct:ct,body:txt});
+                }
                 const b=new Uint8Array(await r.arrayBuffer());
                 let s=''; for(let i=0;i<b.length;i+=32768){s+=String.fromCharCode.apply(null,b.subarray(i,i+32768));}
                 return JSON.stringify({status:st,cr:cr,len:b.length,b64:btoa(s)});
-              }catch(e){return JSON.stringify({err:String(e),name:e.name});}})()""" % (json.dumps(APK_URL), json.dumps(rng))
-              log("EVAL_TRY %s" % rng)
-              r = c.call("Runtime.evaluate", {"expression": js, "awaitPromise": True, "returnByValue": True}, timeout=30)
-              log("RAW_KEYS=%s" % (list((r or {}).keys())))
+              }catch(e){return JSON.stringify({err:String(e),name:e.name});}})()""" % (json.dumps(APK_URL), ("'Range':"+json.dumps(rng)) if rng else "")
+              r = c.call("Runtime.evaluate", {"expression": js, "awaitPromise": True, "returnByValue": True}, timeout=25)
               try:
-                  if "exceptionDetails" in r.get("result", {}):
-                      log("EXC=%r" % (str(r["result"]["exceptionDetails"])[:400],))
                   val = r["result"]["result"]["value"]
                   return json.loads(val)
               except Exception as e:
-                  log("FETCH_PARSE_ERR %r %r" % (e, str(r)[:500]))
-                  return {"err": "parse"}
+                  return {"err": "parse:%r:%r" % (e, str(r)[:200])}
 
-          res = fetch_range("bytes=-65536")
-          log("TAIL_RANGE keys=%s status=%s cr=%s len=%s err=%s" % (
-              list(res.keys()), res.get("status"), res.get("cr"), res.get("len"), res.get("err")))
-          tail = base64.b64decode(res["b64"]) if res.get("b64") else b""
-          log("TAIL_BYTES=%d head=%r" % (len(tail), tail[:16]))
+          res = js_fetch("bytes=-65536")
+          log("JS_FETCH_RANGE status=%s cr=%s cfm=%s ct=%s len=%s err=%s body=%r" % (
+              res.get("status"), res.get("cr"), res.get("cfm"), res.get("ct"), res.get("len"), res.get("err"), (res.get("body") or "")[:120]))
+          res_nr = js_fetch("")
+          log("JS_FETCH_NORANGE status=%s cr=%s cfm=%s ct=%s len=%s err=%s body=%r" % (
+              res_nr.get("status"), res_nr.get("cr"), res_nr.get("cfm"), res_nr.get("ct"), res_nr.get("len"), res_nr.get("err"), (res_nr.get("body") or "")[:120]))
+
+          # test 2: CDP navigation with Range extra header -> small download
+          try:
+              for f, _s in dl_files():
+                  try: os.remove(os.path.join(dl, f))
+                  except Exception: pass
+          except Exception: pass
+          c.call("Network.setCacheDisabled", {"cacheDisabled": True})
+          c.call("Network.setExtraHTTPHeaders", {"headers": {"Range": "bytes=-65536"}})
+          rnav = c.call("Page.navigate", {"url": APK_URL}, timeout=20)
+          log("NAV_RANGE_RESULT=%r" % (str(rnav)[:200],))
+          time.sleep(8)
+          files = dl_files()
+          log("RANGE_DL_FILES=%s" % files)
+          # parse tail if file
+          tail = b""
+          for f, s in files:
+              pth = os.path.join(dl, f)
+              if s >= 65536:
+                  tail = open(pth, "rb").read()[-65536:]
+                  break
+          log("RANGE_TAIL_BYTES=%d head=%r" % (len(tail), tail[:16]))
           if len(tail) >= 22:
               i = tail.rfind(b"PK\x05\x06")
               log("EOCD_INDEX=%d" % i)
               if i >= 0:
                   cd_off32 = struct.unpack("<I", tail[i+16:i+20])[0]
                   log("CD_OFF32=%d" % cd_off32)
-                  if cd_off32 != 0xFFFFFFFF and cd_off32 > 0:
-                      start = max(0, cd_off32 - 131072)
+                  if cd_off32 != 0xFFFFFFFF:
+                      start = max(0, cd_off32 - 1048576)
                       end = cd_off32 - 1
-                      res2 = fetch_range("bytes=%d-%d" % (start, end))
-                      log("SIG_RANGE status=%s cr=%s len=%s err=%s expect=%d" % (
-                          res2.get("status"), res2.get("cr"), res2.get("len"), res2.get("err"), end - start + 1))
-                      sig = base64.b64decode(res2["b64"]) if res2.get("b64") else b""
+                      # clear dl and navigate with next range
+                      for f, _s in dl_files():
+                          try: os.remove(os.path.join(dl, f))
+                          except Exception: pass
+                      c.call("Network.setExtraHTTPHeaders", {"headers": {"Range": "bytes=%d-%d" % (start, end)}})
+                      rnav2 = c.call("Page.navigate", {"url": APK_URL}, timeout=20)
+                      log("NAV_SIG_RESULT=%r" % (str(rnav2)[:160],))
+                      time.sleep(10)
+                      files2 = dl_files()
+                      log("SIG_DL_FILES=%s expect=%d" % (files2, end - start + 1))
+                      sig = b""
+                      for f, s in files2:
+                          pth = os.path.join(dl, f)
+                          if s == end - start + 1:
+                              sig = open(pth, "rb").read()
+                              break
                       log("SIG_BYTES=%d" % len(sig))
                       if len(sig) == end - start + 1:
                           rel = len(sig) - 24
