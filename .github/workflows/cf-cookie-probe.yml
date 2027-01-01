@@ -8,9 +8,9 @@ on:
         required: true
         default: "socks5://183.106.215.208:1080"
       wait_secs:
-        description: max wait for CF clearance
+        description: max wait seconds
         required: false
-        default: "180"
+        default: "240"
 
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: python3 -m pip install --quiet --disable-pip-version-check websocket-client
 
-      - name: Probe cookie range fetch via curl or new tab
+      - name: Probe range via extra HTTP header
         shell: bash
         env:
           PROXY: ${{ inputs.proxy }}
@@ -38,7 +38,7 @@ jobs:
           set -e
           mkdir -p out
           python3 - <<'PY'
-          import json, os, shutil, subprocess, tempfile, time, urllib.request, urllib.parse, struct, hashlib, base64
+          import json, os, shutil, subprocess, tempfile, time, urllib.request, struct, hashlib
           import websocket
 
           CHROME = next((p for p in [
@@ -48,7 +48,7 @@ jobs:
           if not CHROME:
               raise RuntimeError("Chrome not found")
           proxy = os.environ["PROXY"].strip()
-          wait_secs = int(os.environ.get("WAIT_SECS", "180"))
+          wait_secs = int(os.environ.get("WAIT_SECS", "240"))
           APK_URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
           START_URL = "https://dnull.xyz/latest_bs"
 
@@ -68,19 +68,21 @@ jobs:
                   "--no-first-run", "--no-default-browser-check", "--window-size=1366,768", "--lang=en-US",
                   "--remote-debugging-port=9222", "--remote-allow-origins=*",
                   "--safebrowsing-disable-download-protection", "--safebrowsing-disable-auto-update",
-                  "--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble", START_URL]
+                  "--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble", "about:blank"]
           p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
           log("chrome pid=%d proxy=%s" % (p.pid, proxy))
 
           def page_ws():
-              try:
-                  data = json.loads(urllib.request.urlopen("http://127.0.0.1:9222/json/list", timeout=5).read())
-              except Exception:
-                  return None, None
-              for t in data:
-                  if t.get("type") == "page":
-                      return t.get("webSocketDebuggerUrl"), t
+              for _ in range(30):
+                  try:
+                      data = json.loads(urllib.request.urlopen("http://127.0.0.1:9222/json/list", timeout=5).read())
+                      for t in data:
+                          if t.get("type") == "page":
+                              return t.get("webSocketDebuggerUrl"), t
+                  except Exception:
+                      pass
+                  time.sleep(0.5)
               return None, None
 
           class CDP:
@@ -104,24 +106,6 @@ jobs:
                   try: self.ws.close()
                   except Exception: pass
 
-          def get_state():
-              ws_url, t = page_ws()
-              if not ws_url:
-                  return [], "", "", []
-              try:
-                  c = CDP(ws_url)
-              except Exception:
-                  return [], "", "", []
-              try:
-                  r = c.call("Network.getAllCookies")
-                  cookies = (r or {}).get("result", {}).get("cookies", [])
-                  r2 = c.call("Runtime.evaluate", {"expression": "JSON.stringify([navigator.userAgent, location.href])", "returnByValue": True})
-                  val = ((r2 or {}).get("result", {}).get("result", {}) or {}).get("value", "[\"\",\"\"]")
-                  ua, href = json.loads(val)
-                  return cookies, ua, href, []
-              finally:
-                  c.close()
-
           def kill_tree(pid):
               try:
                   subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=15)
@@ -137,85 +121,31 @@ jobs:
               except Exception: pass
               return out
 
-          cookies = []
-          ua = ""
-          href = ""
-          found = False
+          ws_url, _t = page_ws()
+          log("PAGE_WS=%s" % (ws_url[:80] if ws_url else "NONE"))
+          c = CDP(ws_url)
+          c.call("Network.setCacheDisabled", {"cacheDisabled": True})
+          c.call("Network.setExtraHTTPHeaders", {"headers": {"Range": "bytes=-65536"}})
+          c.call("Page.navigate", {"url": START_URL})
+          log("navigated with Range header")
+
           t0 = time.time()
           last = -999
+          tail = b""
           while time.time() - t0 < wait_secs:
               time.sleep(3)
               el = time.time() - t0
-              cookies, ua, href, _ = get_state()
-              cf = [c for c in cookies if c.get("name") == "cf_clearance" and "nullsusercontent" in (c.get("domain") or "")]
               files = dl_files()
-              if el - last >= 10:
+              if el - last >= 8:
                   last = el
-                  log("t=%.0f href=%s cf=%s files=%s" % (el, href[:110], bool(cf), files[:2]))
-              if cf:
-                  found = True
-                  log("CF_CLEARANCE_FOUND t=%.0f domain=%s" % (el, cf[0].get("domain")))
-                  break
-          if not found:
-              log("NO_CF_COOKIE within %ds" % wait_secs)
-              kill_tree(p.pid)
-              shutil.rmtree(base, ignore_errors=True)
-              raise SystemExit(1)
-
-          cookie_items = [c for c in cookies if "nullsusercontent" in (c.get("domain") or "") or "dnull.xyz" in (c.get("domain") or "")]
-          cookie_hdr = "; ".join("%s=%s" % (c["name"], c["value"]) for c in cookie_items)
-          log("UA=%s HREF=%s COOKIES=%s" % (ua, href[:120], [c.get("name") for c in cookie_items]))
-
-          def curl_range(proxy_url, rng, tag):
-              path = os.path.join(base, tag + ".bin")
-              hdrp = path + ".hdr"
-              cmd = ["curl", "-sS", "-x", proxy_url, "--max-time", "30", "--connect-timeout", "10",
-                     "-A", ua, "-H", "Range: " + rng, "-H", "Referer: https://dnull.xyz/",
-                     "-H", "Accept: */*", "-b", cookie_hdr,
-                     "-D", hdrp, "-o", path, "-w", "%{http_code} %{size_download}", APK_URL]
-              r = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
-              data = open(path, "rb").read() if os.path.exists(path) else b""
-              hdr = open(hdrp, "r", errors="replace").read() if os.path.exists(hdrp) else ""
-              log("CURL_RANGE tag=%s proxy=%s res=%r err=%r hdr=%r len=%d" % (
-                  tag, proxy_url[:30], (r.stdout or "").strip(), (r.stderr or "")[:160], hdr[:350], len(data)))
-              return data
-
-          proxy_h = "socks5h://" + proxy.split("://", 1)[1] if proxy.startswith("socks5://") else proxy
-          tail = b""
-          for attempt in range(2):
-              tail = curl_range(proxy_h, "bytes=-65536", "tail%d" % attempt)
+                  log("t=%.0f files=%s" % (el, files[:4]))
+              for f, s in files:
+                  if s == 65536:
+                      tail = open(os.path.join(dl, f), "rb").read()
+                      log("GOT_TAIL t=%.0f file=%s" % (el, f))
+                      break
               if len(tail) == 65536:
                   break
-              time.sleep(2)
-
-          if len(tail) != 65536:
-              # try new tab JS fetch
-              try:
-                  req = urllib.request.Request("http://127.0.0.1:9222/json/new?" + urllib.parse.quote("https://tempweb.nullsusercontent.com/", safe=":/"), method="PUT")
-                  tab = json.loads(urllib.request.urlopen(req, timeout=10).read())
-                  log("NEW_TAB url=%s" % str(tab.get("url"))[:120])
-                  time.sleep(3)
-                  tc = CDP(tab["webSocketDebuggerUrl"])
-                  js = """(async()=>{try{
-                    const r=await fetch(%s,{headers:{Range:'bytes=-65536'},cache:'no-store'});
-                    const st=r.status, cr=r.headers.get('content-range'), cfm=r.headers.get('cf-mitigated');
-                    if(st!==206){let txt='';try{txt=(await r.text()).slice(0,200)}catch(e){};return JSON.stringify({status:st,cr:cr,cfm:cfm,body:txt});}
-                    const b=new Uint8Array(await r.arrayBuffer());
-                    let s='';for(let i=0;i<b.length;i+=32768){s+=String.fromCharCode.apply(null,b.subarray(i,i+32768));}
-                    return JSON.stringify({status:st,cr:cr,len:b.length,b64:btoa(s)});
-                  }catch(e){return JSON.stringify({err:String(e)});}})()""" % json.dumps(APK_URL)
-                  r = tc.call("Runtime.evaluate", {"expression": js, "awaitPromise": True, "returnByValue": True}, timeout=25)
-                  try:
-                      v = json.loads(r["result"]["result"]["value"])
-                  except Exception:
-                      v = {"err": str(r)[:200]}
-                  log("NEWTAB_FETCH status=%s cr=%s len=%s err=%s body=%r" % (v.get("status"), v.get("cr"), v.get("len"), v.get("err"), (v.get("body") or "")[:120]))
-                  if v.get("b64"):
-                      tail = base64.b64decode(v["b64"])
-                  tc.close()
-              except Exception as e:
-                  log("NEWTAB_ERR %r" % (e,))
-
           log("TAIL_LEN=%d head=%r" % (len(tail), tail[:16]))
           if len(tail) >= 22:
               i = tail.rfind(b"PK\x05\x06")
@@ -226,7 +156,26 @@ jobs:
                   if cd_off32 != 0xFFFFFFFF:
                       start = max(0, cd_off32 - 1048576)
                       end = cd_off32 - 1
-                      sig = curl_range(proxy_h, "bytes=%d-%d" % (start, end), "sig")
+                      # clear old files (only the tail file)
+                      for f, s in dl_files():
+                          if s == 65536:
+                              try: os.remove(os.path.join(dl, f))
+                              except Exception: pass
+                      c.call("Network.setExtraHTTPHeaders", {"headers": {"Range": "bytes=%d-%d" % (start, end)}})
+                      c.call("Page.navigate", {"url": APK_URL})
+                      log("navigated sig range %d-%d expect=%d" % (start, end, end - start + 1))
+                      sig = b""
+                      t1 = time.time()
+                      while time.time() - t1 < 40:
+                          time.sleep(3)
+                          files2 = dl_files()
+                          log("sig t=%.0f files=%s" % (time.time() - t1, files2[:4]))
+                          for f, s in files2:
+                              if s == end - start + 1:
+                                  sig = open(os.path.join(dl, f), "rb").read()
+                                  break
+                          if sig:
+                              break
                       log("SIG_BYTES=%d expect=%d" % (len(sig), end - start + 1))
                       if len(sig) == end - start + 1:
                           rel = len(sig) - 24
@@ -255,6 +204,7 @@ jobs:
                                       log("LICENCE len=%d l1=%d l2=%d layout_ok=%s sha256=%s" % (
                                           len(blob), l1, l2, len(blob) == 60 + l1 + l2, hashlib.sha256(blob).hexdigest()))
                                       open("out/license.bin", "wb").write(blob)
+          c.close()
           kill_tree(p.pid)
           shutil.rmtree(base, ignore_errors=True)
           log("DONE")
