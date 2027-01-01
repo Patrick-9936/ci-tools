@@ -157,29 +157,42 @@ jobs:
               shutil.rmtree(base, ignore_errors=True)
               raise SystemExit(1)
 
-          # kill download/Chrome network is fine to keep open, but use CDP fetch first
+          # wait briefly for challenge redirect to settle, then check page state
+          time.sleep(3)
+          cookies2, ua2, href2, _ = get_state()
+          log("POST_CF href=%s cookies=%s" % (href2[:160], [c.get("name") for c in cookies2]))
+          ws_url, _t = page_ws()
+          log("PAGE_WS=%s" % ws_url[:80] if ws_url else "NONE")
+          c = CDP(ws_url)
+
+          # navigate same-origin root so fetch is same-origin
+          log("NAV to tempweb root")
+          rnav = c.call("Page.navigate", {"url": "https://tempweb.nullsusercontent.com/"}, timeout=25)
+          log("NAV_RESULT=%r" % (str(rnav)[:300],))
+          time.sleep(4)
+          try: c.close()
+          except Exception: pass
+          cookies3, ua3, href3, _ = get_state()
+          log("AFTER_NAV href=%s cookies=%s" % (href3[:160], [c.get("name") for c in cookies3]))
           ws_url, _t = page_ws()
           c = CDP(ws_url)
-          log("UA=%s HREF=%s" % (ua, href))
-
-          # navigate same-origin if currently on dnull.xyz
-          if "tempweb.nullsusercontent.com" not in href:
-              log("NAV to tempweb root")
-              c.call("Page.navigate", {"url": "https://tempweb.nullsusercontent.com/"})
-              time.sleep(3)
 
           def fetch_range(rng):
               js = """(async()=>{try{
-                const r=await fetch(%s,{headers:{Range:%s},cache:'no-store'});
+                const ctl=new AbortController(); setTimeout(()=>ctl.abort(),15000);
+                const r=await fetch(%s,{headers:{Range:%s},cache:'no-store',signal:ctl.signal});
                 const st=r.status, cr=r.headers.get('content-range'), cl=r.headers.get('content-length');
                 if(st!==206){try{await r.body.cancel();}catch(e){} return JSON.stringify({status:st,cr:cr,cl:cl,err:'not206'});}
                 const b=new Uint8Array(await r.arrayBuffer());
                 let s=''; for(let i=0;i<b.length;i+=32768){s+=String.fromCharCode.apply(null,b.subarray(i,i+32768));}
                 return JSON.stringify({status:st,cr:cr,len:b.length,b64:btoa(s)});
-              }catch(e){return JSON.stringify({err:String(e)});}})()""" % (json.dumps(APK_URL), json.dumps(rng))
-              r = c.call("Runtime.evaluate", {"expression": js, "awaitPromise": True, "returnByValue": True}, timeout=60)
+              }catch(e){return JSON.stringify({err:String(e),name:e.name});}})()""" % (json.dumps(APK_URL), json.dumps(rng))
+              log("EVAL_TRY %s" % rng)
+              r = c.call("Runtime.evaluate", {"expression": js, "awaitPromise": True, "returnByValue": True}, timeout=30)
               log("RAW_KEYS=%s" % (list((r or {}).keys())))
               try:
+                  if "exceptionDetails" in r.get("result", {}):
+                      log("EXC=%r" % (str(r["result"]["exceptionDetails"])[:400],))
                   val = r["result"]["result"]["value"]
                   return json.loads(val)
               except Exception as e:
