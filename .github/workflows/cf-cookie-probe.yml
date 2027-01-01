@@ -1,0 +1,231 @@
+name: cf cookie range probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      proxy:
+        description: proxy URL
+        required: true
+        default: "socks5://183.106.215.208:1080"
+      wait_secs:
+        description: max wait for CF clearance
+        required: false
+        default: "240"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install websocket-client
+        shell: bash
+        run: python3 -m pip install --quiet --disable-pip-version-check websocket-client
+
+      - name: Probe CF cookie and Range fetch
+        shell: bash
+        env:
+          PROXY: ${{ inputs.proxy }}
+          WAIT_SECS: ${{ inputs.wait_secs }}
+        run: |
+          set -e
+          mkdir -p out
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, tempfile, time, urllib.request, struct, hashlib
+          import websocket
+
+          CHROME = next((p for p in [
+              r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+              r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+          ] if os.path.exists(p)), None)
+          if not CHROME:
+              raise RuntimeError("Chrome not found")
+          proxy = os.environ["PROXY"].strip()
+          wait_secs = int(os.environ.get("WAIT_SECS", "240"))
+          APK_URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+          START_URL = "https://dnull.xyz/latest_bs"
+
+          def log(*a):
+              print(*a, flush=True)
+
+          base = tempfile.mkdtemp(prefix="pdl-")
+          prof = os.path.join(base, "prof")
+          dl = os.path.join(base, "dl")
+          os.makedirs(os.path.join(prof, "Default"), exist_ok=True)
+          os.makedirs(dl, exist_ok=True)
+          prefs = {"download": {"default_directory": dl, "prompt_for_download": False, "directory_upgrade": True},
+                   "safebrowsing": {"enabled": False, "enhanced": False},
+                   "profile": {"exit_type": "Normal", "exited_cleanly": True}}
+          open(os.path.join(prof, "Default", "Preferences"), "w", encoding="utf-8").write(json.dumps(prefs))
+          args = [CHROME, "--user-data-dir=" + prof, "--proxy-server=" + proxy,
+                  "--no-first-run", "--no-default-browser-check", "--window-size=1366,768", "--lang=en-US",
+                  "--remote-debugging-port=9222", "--remote-allow-origins=*",
+                  "--safebrowsing-disable-download-protection", "--safebrowsing-disable-auto-update",
+                  "--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble", START_URL]
+          p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+          log("chrome pid=%d proxy=%s" % (p.pid, proxy))
+
+          def page_ws():
+              try:
+                  data = json.loads(urllib.request.urlopen("http://127.0.0.1:9222/json/list", timeout=5).read())
+              except Exception:
+                  return None
+              for t in data:
+                  if t.get("type") == "page":
+                      return t.get("webSocketDebuggerUrl")
+              return None
+
+          def cdp(ws, method, params=None, _id=[0]):
+              _id[0] += 1
+              cid = _id[0]
+              ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
+              t0 = time.time()
+              while time.time() - t0 < 10:
+                  try:
+                      msg = json.loads(ws.recv())
+                  except Exception:
+                      return None
+                  if msg.get("id") == cid:
+                      return msg
+              return None
+
+          def get_cookies_and_ua():
+              ws_url = page_ws()
+              if not ws_url:
+                  return [], ""
+              try:
+                  ws = websocket.create_connection(ws_url, timeout=10, suppress_origin=True)
+              except Exception as e:
+                  return [], ""
+              try:
+                  r = cdp(ws, "Network.getAllCookies")
+                  cookies = (r or {}).get("result", {}).get("cookies", [])
+                  r2 = cdp(ws, "Runtime.evaluate", {"expression": "navigator.userAgent", "returnByValue": True})
+                  ua = ((r2 or {}).get("result", {}).get("result", {}) or {}).get("value", "")
+                  return cookies, ua
+              finally:
+                  try: ws.close()
+                  except Exception: pass
+
+          def kill_tree(pid):
+              try:
+                  subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=15)
+              except Exception:
+                  pass
+
+          cookies = []
+          ua = ""
+          found = False
+          t0 = time.time()
+          last = -999
+          while time.time() - t0 < wait_secs:
+              time.sleep(3)
+              el = time.time() - t0
+              cookies, ua = get_cookies_and_ua()
+              names = [(c.get("name"), c.get("domain")) for c in cookies]
+              cf = [c for c in cookies if c.get("name") == "cf_clearance" and "nullsusercontent" in (c.get("domain") or "")]
+              files = []
+              try:
+                  files = [(f, os.path.getsize(os.path.join(dl, f))) for f in os.listdir(dl)]
+              except Exception:
+                  pass
+              if el - last >= 10:
+                  last = el
+                  log("t=%.0f cookies=%s cf=%s files=%s" % (el, names, bool(cf), files[:2]))
+              if cf:
+                  found = True
+                  log("CF_CLEARANCE_FOUND t=%.0f domain=%s" % (el, cf[0].get("domain")))
+                  break
+          if not found:
+              log("NO_CF_COOKIE within %ds" % wait_secs)
+              kill_tree(p.pid)
+              shutil.rmtree(base, ignore_errors=True)
+              raise SystemExit(1)
+
+          # save cookies then stop chrome download
+          kill_tree(p.pid)
+          time.sleep(1)
+          cookie_items = [c for c in cookies if "nullsusercontent" in (c.get("domain") or "") or "dnull.xyz" in (c.get("domain") or "")]
+          cookie_hdr = "; ".join("%s=%s" % (c["name"], c["value"]) for c in cookie_items)
+          log("UA=%s" % ua)
+          log("COOKIE_NAMES=%s" % [c.get("name") for c in cookie_items])
+
+          def curl_range(rng, out):
+              cmd = ["curl", "-sS", "-x", proxy, "--max-time", "40", "--connect-timeout", "10",
+                     "-A", ua or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                     "-H", "Range: " + rng, "-H", "Referer: https://dnull.xyz/",
+                     "-H", "Accept: */*", "-b", cookie_hdr,
+                     "-D", out + ".hdr", "-o", out, "-w", "%{http_code} %{size_download}", APK_URL]
+              r = subprocess.run(cmd, capture_output=True, text=True, timeout=50)
+              return (r.stdout or "").strip(), (r.stderr or "")[:200]
+
+          # test tail fetch
+          tail_path = os.path.join(base, "tail.bin")
+          res, err = curl_range("bytes=-65536", tail_path)
+          log("TAIL_RANGE res=%r err=%r" % (res, err))
+          if os.path.exists(tail_path + ".hdr"):
+              log("TAIL_HDR=%r" % open(tail_path + ".hdr").read()[:600])
+          tail = open(tail_path, "rb").read() if os.path.exists(tail_path) else b""
+          log("TAIL_BYTES=%d head=%r" % (len(tail), tail[:16]))
+
+          if len(tail) >= 22:
+              i = tail.rfind(b"PK\x05\x06")
+              log("EOCD_INDEX=%d" % i)
+              if i >= 0:
+                  cd_off32 = struct.unpack("<I", tail[i+16:i+20])[0]
+                  log("CD_OFF32=%d" % cd_off32)
+                  if cd_off32 != 0xFFFFFFFF:
+                      start = max(0, cd_off32 - 131072)
+                      end = cd_off32 - 1
+                      sig_path = os.path.join(base, "sig.bin")
+                      res2, err2 = curl_range("bytes=%d-%d" % (start, end), sig_path)
+                      log("SIG_RANGE res=%r err=%r expect=%d" % (res2, err2, end - start + 1))
+                      sig = open(sig_path, "rb").read() if os.path.exists(sig_path) else b""
+                      log("SIG_BYTES=%d" % len(sig))
+                      if len(sig) == end - start + 1:
+                          rel = len(sig) - 24
+                          tr = sig[rel:rel+24]
+                          log("TR_MAGIC=%r" % tr[8:24])
+                          if tr[8:24] == b"APK Sig Block 42":
+                              sb = struct.unpack("<Q", tr[:8])[0]
+                              log("SB_SIZE=%d" % sb)
+                              block_start_abs = cd_off32 - (sb + 8)
+                              if block_start_abs >= start:
+                                  region = sig[block_start_abs - start: end - start + 1]
+                                  log("SIGBLOCK_REGION=%d" % len(region))
+                                  # region includes leading size(8) ... trailing size(8) magic(16)
+                                  pos = 8
+                                  blob = None
+                                  while pos + 12 <= len(region) - 24:
+                                      plen = struct.unpack("<Q", region[pos:pos+8])[0]
+                                      pid = struct.unpack("<I", region[pos+8:pos+12])[0]
+                                      log("PAIR id=0x%08x len=%d at=%d" % (pid, plen, pos))
+                                      if pid == 0x544e3713:
+                                          blob = region[pos+12:pos+12+plen-4]
+                                          break
+                                      pos += 8 + plen
+                                  if blob:
+                                      l1 = struct.unpack("<H", blob[56:58])[0]
+                                      l2 = struct.unpack("<H", blob[58+l1:60+l1])[0]
+                                      log("LICENCE len=%d l1=%d l2=%d layout_ok=%s sha256=%s" % (
+                                          len(blob), l1, l2, len(blob) == 60 + l1 + l2, hashlib.sha256(blob).hexdigest()))
+                                      open("out/license.bin", "wb").write(blob)
+          shutil.rmtree(base, ignore_errors=True)
+          log("DONE")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-result
+          path: out/
+          retention-days: 1
+          if-no-files-found: warn
