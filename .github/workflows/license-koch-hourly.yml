@@ -2,6 +2,15 @@ name: license koch hourly
 
 on:
   workflow_dispatch:
+    inputs:
+      proxies:
+        description: comma-separated proxy URLs for this run (optional)
+        required: false
+        default: ""
+      n_parallel:
+        description: parallel Chrome/proxy attempts per run
+        required: false
+        default: "3"
 
 permissions:
   contents: read
@@ -9,20 +18,23 @@ permissions:
 jobs:
   fetch:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Download APK via real Chrome (socks5 rotation, passes CF challenge)
+      - name: Download APK via real Chrome (parallel proxy rotation)
         shell: bash
+        env:
+          PROXIES: ${{ inputs.proxies }}
+          N_PARALLEL: ${{ inputs.n_parallel }}
         run: |
           set -e
           mkdir -p out
           python3 - <<'PY'
-          import json, os, shutil, subprocess, sys, tempfile, time
+          import json, os, shutil, subprocess, sys, tempfile, time, threading, queue
 
           CHROME = next((p for p in [
               r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -31,44 +43,54 @@ jobs:
           if not CHROME:
               raise RuntimeError("Chrome not found")
 
-          # socks5 proxies verified live from worker (403 = Cloudflare reached).
-          # Order: proven Chrome/CF passers first (57.128.231.218:1008 passes CF in ~40s),
-          # proxies that hang on CF challenge last.
+          # Static fallback socks5/http proxies (403 = Cloudflare reached).
           PROXIES = [
-              "socks5://57.128.231.218:1008",
               "socks5://183.106.215.208:1080",
-              "socks5://37.18.73.60:5566",
-              "socks5://82.180.146.251:10800",
+              "socks5://57.128.231.218:1008",
               "socks5://101.36.104.46:10808",
-              "socks5://57.128.231.218:1006",
-              "socks5://177.253.195.147:1080",
-              "socks5://103.18.78.156:1080",
+              "socks5://82.180.146.251:10800",
               "socks5://123.58.219.171:10808",
               "socks5://122.187.52.182:1080",
-              "socks5://187.251.130.210:1080",
+              "socks5://37.18.73.60:5566",
+              "socks5://149.104.24.86:40001",
+              "socks5://122.179.153.215:1080",
+              "socks5://183.82.122.224:1080",
+              "http://34.222.224.107:3128",
+              "http://51.79.177.155:1082",
+              "http://100.6.81.109:8888",
+              "socks5://121.169.46.116:1090",
+              "http://31.97.17.41:40000",
+              "socks5://5.253.247.48:1080",
               "socks5://5.255.109.35:1080",
           ]
           env_proxies = [p.strip() for p in os.environ.get("PROXIES", "").split(",") if p.strip()]
           if env_proxies:
               PROXIES = env_proxies + [p for p in PROXIES if p not in env_proxies]
+          try:
+              N_PARALLEL = max(1, min(6, int(os.environ.get("N_PARALLEL", "3") or "3")))
+          except Exception:
+              N_PARALLEL = 3
 
           APK_URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
           START_URL = "https://dnull.xyz/latest_bs"
           MIN_APK = 1300000000
-          GLOBAL_BUDGET = 2100      # 36 min for all proxy attempts (job timeout 45)
-          NO_START_LIMIT = 180      # max wait for CF pass + download start
-          TOTAL_ATTEMPT_CAP = 600   # CF + 1.36GB download cap per attempt
-          STALL_LIMIT = 60          # abort attempt if downloaded size frozen
+          GLOBAL_BUDGET = 600      # 10 min total across parallel attempts
+          NO_START_LIMIT = 150     # max wait for CF pass + download start per attempt
+          ATTEMPT_CAP = 300        # max duration of a single proxy attempt
+          STALL_LIMIT = 45         # abort attempt if downloaded size frozen
+
+          log_lock = threading.Lock()
 
           def log(*a):
-              print(*a, flush=True)
+              with log_lock:
+                  print(*a, flush=True)
 
           def precheck(proxy):
               try:
                   r = subprocess.run(
-                      ["curl", "-s", "-x", proxy, "--max-time", "8", "--connect-timeout", "6",
+                      ["curl", "-s", "-x", proxy, "--max-time", "7", "--connect-timeout", "5",
                        "-r", "0-31", APK_URL, "-o", os.devnull, "-w", "%{http_code}"],
-                      capture_output=True, text=True, timeout=12)
+                      capture_output=True, text=True, timeout=11)
                   return (r.stdout or "").strip()
               except Exception:
                   return "000"
@@ -79,13 +101,15 @@ jobs:
               except Exception:
                   pass
 
-          def try_proxy(proxy, t0):
-              log("=== TRY %s elapsed=%.0fs" % (proxy, time.time() - t0))
-              pre = precheck(proxy)
-              log("precheck %s -> %s" % (proxy, pre))
-              if pre != "403":
+          def try_proxy(proxy, idx, deadline, winner, win_lock, t0):
+              if winner.is_set() or time.time() > deadline:
                   return None
-              base = tempfile.mkdtemp(prefix="pdl-")
+              log("[%d] TRY %s elapsed=%.0fs" % (idx, proxy, time.time() - t0))
+              pre = precheck(proxy)
+              log("[%d] precheck %s -> %s" % (idx, proxy, pre))
+              if winner.is_set() or pre != "403":
+                  return None
+              base = tempfile.mkdtemp(prefix="pdl%d-" % idx)
               prof = os.path.join(base, "prof")
               dl = os.path.join(base, "dl")
               os.makedirs(os.path.join(prof, "Default"), exist_ok=True)
@@ -100,7 +124,7 @@ jobs:
                       "--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble", START_URL]
               p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-              log("chrome pid=%d" % p.pid)
+              log("[%d] chrome pid=%d" % (idx, p.pid))
               apk = None
               started = False
               last_size = -1
@@ -112,8 +136,11 @@ jobs:
                       time.sleep(4)
                       now = time.time()
                       el = now - ts
-                      if now - t0 > GLOBAL_BUDGET:
-                          log("global budget exhausted")
+                      if winner.is_set():
+                          log("[%d] other attempt won, abort" % idx)
+                          break
+                      if now > deadline:
+                          log("[%d] global budget exhausted" % idx)
                           break
                       files = []
                       for f in os.listdir(dl):
@@ -128,28 +155,28 @@ jobs:
                           started = True
                           last_size = total
                           last_grow = now
-                          log("DL_START t=%.0f files=%s" % (el, files[:2]))
+                          log("[%d] DL_START t=%.0f files=%s" % (idx, el, files[:2]))
                       if started:
                           if total != last_size:
                               last_size = total
                               last_grow = now
                           if el - last_log >= 20:
                               last_log = el
-                              log("DL t=%.0f size=%d" % (el, total))
+                              log("[%d] DL t=%.0f size=%d" % (idx, el, total))
                           if apks and not crds:
                               if apks[0][1] >= MIN_APK:
                                   apk = os.path.join(dl, apks[0][0])
-                              log("DL_END t=%.0f files=%s" % (el, apks[:1]))
+                              log("[%d] DL_END t=%.0f files=%s" % (idx, el, apks[:1]))
                               break
                           if now - last_grow > STALL_LIMIT:
-                              log("STALLED at %d bytes, abort attempt" % total)
+                              log("[%d] STALLED at %d bytes, abort attempt" % (idx, total))
                               break
                       else:
                           if el > NO_START_LIMIT:
-                              log("NO_START within %.0fs (CF/timeout), abort attempt" % NO_START_LIMIT)
+                              log("[%d] NO_START within %.0fs (CF/timeout), abort attempt" % (idx, NO_START_LIMIT))
                               break
-                      if el > TOTAL_ATTEMPT_CAP:
-                          log("attempt cap %.0fs reached" % TOTAL_ATTEMPT_CAP)
+                      if el > ATTEMPT_CAP:
+                          log("[%d] attempt cap %.0fs reached" % (idx, ATTEMPT_CAP))
                           break
               finally:
                   kill_tree(p.pid)
@@ -160,23 +187,49 @@ jobs:
               size = os.path.getsize(apk)
               with open(apk, "rb") as f:
                   head = f.read(2)
-              log("download file=%s bytes=%d head=%r" % (os.path.basename(apk), size, head))
+              log("[%d] download file=%s bytes=%d head=%r" % (idx, os.path.basename(apk), size, head))
               if size < MIN_APK or head != b"PK":
-                  log("FAILED: bad apk")
+                  log("[%d] FAILED: bad apk" % idx)
                   shutil.rmtree(base, ignore_errors=True)
                   return None
+              with win_lock:
+                  if winner.is_set():
+                      shutil.rmtree(base, ignore_errors=True)
+                      return None
+                  winner.set()
+              log("[%d] SUCCESS proxy=%s bytes=%d total=%.0fs" % (idx, proxy, size, time.time() - t0))
               return apk
 
           t0 = time.time()
-          apk = None
+          deadline = t0 + GLOBAL_BUDGET
+          q = queue.Queue()
           for proxy in PROXIES:
-              if time.time() - t0 > GLOBAL_BUDGET - 60:
-                  log("not enough budget for another attempt")
-                  break
-              apk = try_proxy(proxy, t0)
-              if apk:
-                  log("SUCCESS proxy=%s total=%.0fs" % (proxy, time.time() - t0))
-                  break
+              q.put(proxy)
+          winner = threading.Event()
+          win_lock = threading.Lock()
+          result = {"apk": None, "proxy": None}
+
+          def worker(idx):
+              while not winner.is_set() and time.time() < deadline:
+                  try:
+                      proxy = q.get_nowait()
+                  except queue.Empty:
+                      return
+                  apk = try_proxy(proxy, idx, deadline, winner, win_lock, t0)
+                  if apk:
+                      with win_lock:
+                          if result["apk"] is None:
+                              result["apk"] = apk
+                              result["proxy"] = proxy
+                      return
+
+          nth = min(N_PARALLEL, max(1, len(PROXIES)))
+          threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(nth)]
+          for th in threads:
+              th.start()
+          for th in threads:
+              th.join(timeout=max(1, GLOBAL_BUDGET + 30 - (time.time() - t0)))
+          apk = result["apk"]
           if not apk:
               log("FAILED: all proxy attempts exhausted")
               sys.exit(1)
