@@ -1,0 +1,45 @@
+name: koch port probe
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: proxy host
+        required: true
+        default: "57.128.231.218"
+      start_port:
+        required: true
+        default: "1000"
+      end_port:
+        required: true
+        default: "1100"
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Scan socks5 ports
+        env:
+          HOST: ${{ inputs.host }}
+          START: ${{ inputs.start_port }}
+          END: ${{ inputs.end_port }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, concurrent.futures
+          host=os.environ["HOST"]; start=int(os.environ["START"]); end=int(os.environ["END"])
+          url="https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+          def chk(port):
+              p=f"socks5://{host}:{port}"
+              try:
+                  r=subprocess.run(["curl","-s","-x",p,"--max-time","6","--connect-timeout","4","-r","0-31","-o","/dev/null","-w","%{http_code} %{time_total}",url],capture_output=True,text=True,timeout=8)
+                  return port,(r.stdout or "").strip()
+              except Exception:
+                  return port,"ERR"
+          with concurrent.futures.ThreadPoolExecutor(max_workers=30) as ex:
+              res=list(ex.map(chk, range(start,end+1)))
+          for p,o in res:
+              if o.startswith("403"):
+                  print(f"OPEN403 {p} {o}")
+          print("DONE")
+          PY
