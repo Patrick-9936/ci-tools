@@ -45,8 +45,10 @@ jobs:
 
           # Static fallback socks5/http proxies (403 = Cloudflare reached).
           PROXIES = [
-              "socks5://183.106.215.208:1080",
               "socks5://57.128.231.218:1008",
+              "socks5://183.106.215.208:1080",
+              "socks5://57.128.231.218:1006",
+              "socks5://121.169.46.116:1090",
               "socks5://101.36.104.46:10808",
               "socks5://82.180.146.251:10800",
               "socks5://123.58.219.171:10808",
@@ -58,7 +60,6 @@ jobs:
               "http://34.222.224.107:3128",
               "http://51.79.177.155:1082",
               "http://100.6.81.109:8888",
-              "socks5://121.169.46.116:1090",
               "http://31.97.17.41:40000",
               "socks5://5.253.247.48:1080",
               "socks5://5.255.109.35:1080",
@@ -74,10 +75,10 @@ jobs:
           APK_URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
           START_URL = "https://dnull.xyz/latest_bs"
           MIN_APK = 1300000000
-          GLOBAL_BUDGET = 600      # 10 min total across parallel attempts
-          NO_START_LIMIT = 150     # max wait for CF pass + download start per attempt
-          ATTEMPT_CAP = 300        # max duration of a single proxy attempt
-          STALL_LIMIT = 45         # abort attempt if downloaded size frozen
+          GLOBAL_BUDGET = 650      # 10.8 min total across parallel attempts
+          NO_START_LIMIT = 75      # max wait for CF pass + download start per attempt
+          ATTEMPT_CAP = 280        # max duration of a single proxy attempt
+          STALL_LIMIT = 40         # abort attempt if downloaded size frozen
 
           log_lock = threading.Lock()
 
