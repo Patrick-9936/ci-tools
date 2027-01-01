@@ -36,7 +36,7 @@ jobs:
   fetch:
     needs: prepare
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       max-parallel: 20
@@ -67,23 +67,27 @@ jobs:
           if not CHROME:
               raise RuntimeError("Chrome not found")
 
-          PRIMARY = ["socks5://57.128.231.218:1006", "socks5://57.128.231.218:1008"]
+          PRIMARY = [
+              "socks5://57.128.231.218:1006",
+              "socks5://57.128.231.218:1007",
+              "socks5://57.128.231.218:1008",
+              "socks5://57.128.231.218:1009",
+          ]
           REST = [
+              "socks5://57.128.231.218:1008",
+              "socks5://57.128.231.218:1006",
+              "socks5://57.128.231.218:1009",
+              "socks5://57.128.231.218:1007",
+              "socks5://5.255.109.35:1080",
               "socks5://183.106.215.208:1080",
               "socks5://121.169.46.116:1090",
               "socks5://101.36.104.46:10808",
               "socks5://82.180.146.251:10800",
-              "socks5://123.58.219.171:10808",
-              "socks5://122.187.52.182:1080",
-              "socks5://37.18.73.60:5566",
-              "socks5://5.255.109.35:1080",
           ]
           env_proxies = [p.strip() for p in os.environ.get("PROXIES", "").split(",") if p.strip()]
           run_no = int(os.environ.get("RUN_NO", "1") or "1")
-          if run_no % 2 == 1:
-              prim = [PRIMARY[0], PRIMARY[1]]
-          else:
-              prim = [PRIMARY[1], PRIMARY[0]]
+          idx = (run_no - 1) % len(PRIMARY)
+          prim = [PRIMARY[idx]]
           proxies = prim + [p for p in env_proxies if p not in prim] + [p for p in REST if p not in prim and p not in env_proxies]
           n_parallel = 1
           direct_first = os.environ.get("DIRECT", "1").strip() != "0"
@@ -91,10 +95,10 @@ jobs:
           APK_URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
           START_URL = "https://dnull.xyz/latest_bs"
           MIN_APK = 1300000000
-          GLOBAL_BUDGET = 800
+          GLOBAL_BUDGET = 1000
           NO_START_LIMIT = 75
-          ATTEMPT_CAP = 420
-          STALL_LIMIT = 40
+          ATTEMPT_CAP = 650
+          STALL_LIMIT = 45
 
           log_lock = threading.Lock()
 
