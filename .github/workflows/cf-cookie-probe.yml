@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: python3 -m pip install --quiet --disable-pip-version-check websocket-client
 
-      - name: Probe CF cookie and Range fetch
+      - name: Probe CF cookie and Range fetch via CDP
         shell: bash
         env:
           PROXY: ${{ inputs.proxy }}
@@ -38,7 +38,7 @@ jobs:
           set -e
           mkdir -p out
           python3 - <<'PY'
-          import json, os, shutil, subprocess, tempfile, time, urllib.request, struct, hashlib
+          import json, os, shutil, subprocess, tempfile, time, urllib.request, struct, hashlib, base64
           import websocket
 
           CHROME = next((p for p in [
@@ -77,43 +77,50 @@ jobs:
               try:
                   data = json.loads(urllib.request.urlopen("http://127.0.0.1:9222/json/list", timeout=5).read())
               except Exception:
-                  return None
+                  return None, None
               for t in data:
                   if t.get("type") == "page":
-                      return t.get("webSocketDebuggerUrl")
-              return None
+                      return t.get("webSocketDebuggerUrl"), t
+              return None, None
 
-          def cdp(ws, method, params=None, _id=[0]):
-              _id[0] += 1
-              cid = _id[0]
-              ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
-              t0 = time.time()
-              while time.time() - t0 < 10:
-                  try:
-                      msg = json.loads(ws.recv())
-                  except Exception:
-                      return None
-                  if msg.get("id") == cid:
-                      return msg
-              return None
-
-          def get_cookies_and_ua():
-              ws_url = page_ws()
-              if not ws_url:
-                  return [], ""
-              try:
-                  ws = websocket.create_connection(ws_url, timeout=10, suppress_origin=True)
-              except Exception as e:
-                  return [], ""
-              try:
-                  r = cdp(ws, "Network.getAllCookies")
-                  cookies = (r or {}).get("result", {}).get("cookies", [])
-                  r2 = cdp(ws, "Runtime.evaluate", {"expression": "navigator.userAgent", "returnByValue": True})
-                  ua = ((r2 or {}).get("result", {}).get("result", {}) or {}).get("value", "")
-                  return cookies, ua
-              finally:
-                  try: ws.close()
+          class CDP:
+              def __init__(self, ws_url):
+                  self.ws = websocket.create_connection(ws_url, timeout=20, suppress_origin=True)
+                  self.cid = 0
+              def call(self, method, params=None, timeout=30):
+                  self.cid += 1
+                  cid = self.cid
+                  self.ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
+                  t0 = time.time()
+                  while time.time() - t0 < timeout:
+                      try:
+                          msg = json.loads(self.ws.recv())
+                      except Exception:
+                          return None
+                      if msg.get("id") == cid:
+                          return msg
+                  return None
+              def close(self):
+                  try: self.ws.close()
                   except Exception: pass
+
+          def get_state():
+              ws_url, t = page_ws()
+              if not ws_url:
+                  return [], "", "", []
+              try:
+                  c = CDP(ws_url)
+              except Exception:
+                  return [], "", "", []
+              try:
+                  r = c.call("Network.getAllCookies")
+                  cookies = (r or {}).get("result", {}).get("cookies", [])
+                  r2 = c.call("Runtime.evaluate", {"expression": "JSON.stringify([navigator.userAgent, location.href])", "returnByValue": True})
+                  val = ((r2 or {}).get("result", {}).get("result", {}) or {}).get("value", "[\"\",\"\"]")
+                  ua, href = json.loads(val)
+                  return cookies, ua, href, []
+              finally:
+                  c.close()
 
           def kill_tree(pid):
               try:
@@ -123,14 +130,14 @@ jobs:
 
           cookies = []
           ua = ""
+          href = ""
           found = False
           t0 = time.time()
           last = -999
           while time.time() - t0 < wait_secs:
               time.sleep(3)
               el = time.time() - t0
-              cookies, ua = get_cookies_and_ua()
-              names = [(c.get("name"), c.get("domain")) for c in cookies]
+              cookies, ua, href, _ = get_state()
               cf = [c for c in cookies if c.get("name") == "cf_clearance" and "nullsusercontent" in (c.get("domain") or "")]
               files = []
               try:
@@ -139,7 +146,7 @@ jobs:
                   pass
               if el - last >= 10:
                   last = el
-                  log("t=%.0f cookies=%s cf=%s files=%s" % (el, names, bool(cf), files[:2]))
+                  log("t=%.0f href=%s cf=%s files=%s" % (el, href[:100], bool(cf), files[:2]))
               if cf:
                   found = True
                   log("CF_CLEARANCE_FOUND t=%.0f domain=%s" % (el, cf[0].get("domain")))
@@ -150,45 +157,53 @@ jobs:
               shutil.rmtree(base, ignore_errors=True)
               raise SystemExit(1)
 
-          # save cookies then stop chrome download
-          kill_tree(p.pid)
-          time.sleep(1)
-          cookie_items = [c for c in cookies if "nullsusercontent" in (c.get("domain") or "") or "dnull.xyz" in (c.get("domain") or "")]
-          cookie_hdr = "; ".join("%s=%s" % (c["name"], c["value"]) for c in cookie_items)
-          log("UA=%s" % ua)
-          log("COOKIE_NAMES=%s" % [c.get("name") for c in cookie_items])
+          # kill download/Chrome network is fine to keep open, but use CDP fetch first
+          ws_url, _t = page_ws()
+          c = CDP(ws_url)
+          log("UA=%s HREF=%s" % (ua, href))
 
-          def curl_range(rng, out):
-              cmd = ["curl", "-sS", "-x", proxy, "--max-time", "40", "--connect-timeout", "10",
-                     "-A", ua or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                     "-H", "Range: " + rng, "-H", "Referer: https://dnull.xyz/",
-                     "-H", "Accept: */*", "-b", cookie_hdr,
-                     "-D", out + ".hdr", "-o", out, "-w", "%{http_code} %{size_download}", APK_URL]
-              r = subprocess.run(cmd, capture_output=True, text=True, timeout=50)
-              return (r.stdout or "").strip(), (r.stderr or "")[:200]
+          # navigate same-origin if currently on dnull.xyz
+          if "tempweb.nullsusercontent.com" not in href:
+              log("NAV to tempweb root")
+              c.call("Page.navigate", {"url": "https://tempweb.nullsusercontent.com/"})
+              time.sleep(3)
 
-          # test tail fetch
-          tail_path = os.path.join(base, "tail.bin")
-          res, err = curl_range("bytes=-65536", tail_path)
-          log("TAIL_RANGE res=%r err=%r" % (res, err))
-          if os.path.exists(tail_path + ".hdr"):
-              log("TAIL_HDR=%r" % open(tail_path + ".hdr").read()[:600])
-          tail = open(tail_path, "rb").read() if os.path.exists(tail_path) else b""
+          def fetch_range(rng):
+              js = """(async()=>{try{
+                const r=await fetch(%s,{headers:{Range:%s},cache:'no-store'});
+                const st=r.status, cr=r.headers.get('content-range'), cl=r.headers.get('content-length');
+                if(st!==206){try{await r.body.cancel();}catch(e){} return JSON.stringify({status:st,cr:cr,cl:cl,err:'not206'});}
+                const b=new Uint8Array(await r.arrayBuffer());
+                let s=''; for(let i=0;i<b.length;i+=32768){s+=String.fromCharCode.apply(null,b.subarray(i,i+32768));}
+                return JSON.stringify({status:st,cr:cr,len:b.length,b64:btoa(s)});
+              }catch(e){return JSON.stringify({err:String(e)});}})()""" % (json.dumps(APK_URL), json.dumps(rng))
+              r = c.call("Runtime.evaluate", {"expression": js, "awaitPromise": True, "returnByValue": True}, timeout=60)
+              log("RAW_KEYS=%s" % (list((r or {}).keys())))
+              try:
+                  val = r["result"]["result"]["value"]
+                  return json.loads(val)
+              except Exception as e:
+                  log("FETCH_PARSE_ERR %r %r" % (e, str(r)[:500]))
+                  return {"err": "parse"}
+
+          res = fetch_range("bytes=-65536")
+          log("TAIL_RANGE keys=%s status=%s cr=%s len=%s err=%s" % (
+              list(res.keys()), res.get("status"), res.get("cr"), res.get("len"), res.get("err")))
+          tail = base64.b64decode(res["b64"]) if res.get("b64") else b""
           log("TAIL_BYTES=%d head=%r" % (len(tail), tail[:16]))
-
           if len(tail) >= 22:
               i = tail.rfind(b"PK\x05\x06")
               log("EOCD_INDEX=%d" % i)
               if i >= 0:
                   cd_off32 = struct.unpack("<I", tail[i+16:i+20])[0]
                   log("CD_OFF32=%d" % cd_off32)
-                  if cd_off32 != 0xFFFFFFFF:
+                  if cd_off32 != 0xFFFFFFFF and cd_off32 > 0:
                       start = max(0, cd_off32 - 131072)
                       end = cd_off32 - 1
-                      sig_path = os.path.join(base, "sig.bin")
-                      res2, err2 = curl_range("bytes=%d-%d" % (start, end), sig_path)
-                      log("SIG_RANGE res=%r err=%r expect=%d" % (res2, err2, end - start + 1))
-                      sig = open(sig_path, "rb").read() if os.path.exists(sig_path) else b""
+                      res2 = fetch_range("bytes=%d-%d" % (start, end))
+                      log("SIG_RANGE status=%s cr=%s len=%s err=%s expect=%d" % (
+                          res2.get("status"), res2.get("cr"), res2.get("len"), res2.get("err"), end - start + 1))
+                      sig = base64.b64decode(res2["b64"]) if res2.get("b64") else b""
                       log("SIG_BYTES=%d" % len(sig))
                       if len(sig) == end - start + 1:
                           rel = len(sig) - 24
@@ -201,7 +216,6 @@ jobs:
                               if block_start_abs >= start:
                                   region = sig[block_start_abs - start: end - start + 1]
                                   log("SIGBLOCK_REGION=%d" % len(region))
-                                  # region includes leading size(8) ... trailing size(8) magic(16)
                                   pos = 8
                                   blob = None
                                   while pos + 12 <= len(region) - 24:
@@ -218,6 +232,9 @@ jobs:
                                       log("LICENCE len=%d l1=%d l2=%d layout_ok=%s sha256=%s" % (
                                           len(blob), l1, l2, len(blob) == 60 + l1 + l2, hashlib.sha256(blob).hexdigest()))
                                       open("out/license.bin", "wb").write(blob)
+          try: c.close()
+          except Exception: pass
+          kill_tree(p.pid)
           shutil.rmtree(base, ignore_errors=True)
           log("DONE")
           PY
