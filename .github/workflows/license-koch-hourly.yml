@@ -37,18 +37,16 @@ jobs:
           PROXIES = [
               "socks5://57.128.231.218:1008",
               "socks5://183.106.215.208:1080",
-              "socks5://157.90.113.23:9052",
-              "socks5://113.160.188.21:1080",
-              "socks5://102.220.91.62:1081",
               "socks5://37.18.73.60:5566",
-              "socks5://41.72.197.222:1080",
               "socks5://82.180.146.251:10800",
-              "socks5://113.176.118.150:1080",
               "socks5://101.36.104.46:10808",
-              "socks5://101.36.104.239:10808",
               "socks5://57.128.231.218:1006",
-              "socks5://72.201.182.119:1080",
-              "socks5://190.218.74.74:1080",
+              "socks5://177.253.195.147:1080",
+              "socks5://103.18.78.156:1080",
+              "socks5://123.58.219.171:10808",
+              "socks5://122.187.52.182:1080",
+              "socks5://187.251.130.210:1080",
+              "socks5://5.255.109.35:1080",
           ]
           env_proxies = [p.strip() for p in os.environ.get("PROXIES", "").split(",") if p.strip()]
           if env_proxies:
@@ -57,10 +55,10 @@ jobs:
           APK_URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
           START_URL = "https://dnull.xyz/latest_bs"
           MIN_APK = 1300000000
-          GLOBAL_BUDGET = 2160      # 36 min for all proxy attempts (job timeout 45)
-          NO_START_LIMIT = 360      # max wait for CF pass + download start
-          TOTAL_ATTEMPT_CAP = 660   # CF + 1.36GB download cap per attempt
-          STALL_LIMIT = 75          # abort attempt if downloaded size frozen
+          GLOBAL_BUDGET = 2100      # 36 min for all proxy attempts (job timeout 45)
+          NO_START_LIMIT = 180      # max wait for CF pass + download start
+          TOTAL_ATTEMPT_CAP = 600   # CF + 1.36GB download cap per attempt
+          STALL_LIMIT = 60          # abort attempt if downloaded size frozen
 
           def log(*a):
               print(*a, flush=True)
