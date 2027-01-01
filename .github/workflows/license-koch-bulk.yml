@@ -67,9 +67,8 @@ jobs:
           if not CHROME:
               raise RuntimeError("Chrome not found")
 
-          STATIC_PROXIES = [
-              "socks5://57.128.231.218:1006",
-              "socks5://57.128.231.218:1008",
+          PRIMARY = ["socks5://57.128.231.218:1006", "socks5://57.128.231.218:1008"]
+          REST = [
               "socks5://183.106.215.208:1080",
               "socks5://121.169.46.116:1090",
               "socks5://101.36.104.46:10808",
@@ -80,23 +79,21 @@ jobs:
               "socks5://5.255.109.35:1080",
           ]
           env_proxies = [p.strip() for p in os.environ.get("PROXIES", "").split(",") if p.strip()]
-          proxies = env_proxies + [p for p in STATIC_PROXIES if p not in env_proxies]
           run_no = int(os.environ.get("RUN_NO", "1") or "1")
-          if proxies:
-              shift = (run_no - 1) % len(proxies)
-              proxies = proxies[shift:] + proxies[:shift]
-          try:
-              n_parallel = max(1, min(6, int(os.environ.get("N_PARALLEL", "4") or "4")))
-          except Exception:
-              n_parallel = 4
+          if run_no % 2 == 1:
+              prim = [PRIMARY[0], PRIMARY[1]]
+          else:
+              prim = [PRIMARY[1], PRIMARY[0]]
+          proxies = prim + [p for p in env_proxies if p not in prim] + [p for p in REST if p not in prim and p not in env_proxies]
+          n_parallel = 1
           direct_first = os.environ.get("DIRECT", "1").strip() != "0"
 
           APK_URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
           START_URL = "https://dnull.xyz/latest_bs"
           MIN_APK = 1300000000
-          GLOBAL_BUDGET = 650
+          GLOBAL_BUDGET = 800
           NO_START_LIMIT = 75
-          ATTEMPT_CAP = 300
+          ATTEMPT_CAP = 420
           STALL_LIMIT = 40
 
           log_lock = threading.Lock()
