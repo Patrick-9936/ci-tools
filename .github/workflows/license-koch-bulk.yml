@@ -1,0 +1,351 @@
+name: license koch bulk
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "how many parallel jobs / APK downloads (1-20)"
+        required: false
+        default: "20"
+      direct:
+        description: "try direct Chrome without proxy first (1/0)"
+        required: false
+        default: "1"
+      proxies:
+        description: "comma-separated fallback proxies (optional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          n="${{ github.event.inputs.count || 20 }}"
+          case "$n" in (*[!0-9]*|'') n=20;; esac
+          [ "$n" -ge 1 ] || n=1
+          [ "$n" -le 20 ] || n=20
+          echo "matrix=$(python3 -c "import json; print(json.dumps(list(range(1, int('$n') + 1))))")" >> "$GITHUB_OUTPUT"
+
+  fetch:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        run: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download APK via real Chrome (direct or proxy rotation)
+        shell: bash
+        env:
+          DIRECT: ${{ inputs.direct }}
+          PROXIES: ${{ inputs.proxies }}
+          RUN_NO: ${{ matrix.run }}
+        run: |
+          set -e
+          mkdir -p out
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, sys, tempfile, time, threading, queue, random
+
+          CHROME = next((p for p in [
+              r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+              r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+          ] if os.path.exists(p)), None)
+          if not CHROME:
+              raise RuntimeError("Chrome not found")
+
+          PRIMARY = [
+              "socks5://57.128.231.218:1006",
+              "socks5://57.128.231.218:1007",
+              "socks5://57.128.231.218:1008",
+              "socks5://57.128.231.218:1009",
+          ]
+          REST = [
+              "socks5://57.128.231.218:1008",
+              "socks5://57.128.231.218:1006",
+              "socks5://57.128.231.218:1009",
+              "socks5://57.128.231.218:1007",
+              "socks5://5.255.109.35:1080",
+              "socks5://183.106.215.208:1080",
+              "socks5://121.169.46.116:1090",
+              "socks5://101.36.104.46:10808",
+              "socks5://82.180.146.251:10800",
+          ]
+          env_proxies = [p.strip() for p in os.environ.get("PROXIES", "").split(",") if p.strip()]
+          run_no = int(os.environ.get("RUN_NO", "1") or "1")
+          if env_proxies:
+              idx = (run_no - 1) % len(env_proxies)
+              prim = [env_proxies[idx]]
+              rest = [p for p in env_proxies if p not in prim] + PRIMARY + REST
+          else:
+              idx = (run_no - 1) % len(PRIMARY)
+              prim = [PRIMARY[idx]]
+              rest = REST
+          proxies = prim + [p for p in rest if p not in prim]
+          n_parallel = 1
+          direct_first = os.environ.get("DIRECT", "1").strip() != "0"
+
+          APK_URL = "https://tempweb.nullsusercontent.com/fpapk/nb_70.877_release_27b91f81.apk"
+          START_URL = "https://dnull.xyz/latest_bs"
+          MIN_APK = 1300000000
+          GLOBAL_BUDGET = 1000
+          NO_START_LIMIT = 75
+          ATTEMPT_CAP = 650
+          STALL_LIMIT = 45
+
+          log_lock = threading.Lock()
+
+          def log(*a):
+              with log_lock:
+                  print(*a, flush=True)
+
+          def precheck(proxy):
+              try:
+                  r = subprocess.run(
+                      ["curl", "-s", "-x", proxy, "--max-time", "7", "--connect-timeout", "5",
+                       "-r", "0-31", APK_URL, "-o", os.devnull, "-w", "%{http_code}"],
+                      capture_output=True, text=True, timeout=11)
+                  return (r.stdout or "").strip()
+              except Exception:
+                  return "000"
+
+          def kill_tree(pid):
+              try:
+                  subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=15)
+              except Exception:
+                  pass
+
+          def attempt(proxy, label, idx, deadline, winner, win_lock, t0):
+              if winner.is_set() or time.time() > deadline:
+                  return None
+              if proxy is not None:
+                  log("[%d] TRY %s %s elapsed=%.0fs" % (idx, label, proxy, time.time() - t0))
+                  pre = precheck(proxy)
+                  log("[%d] precheck %s -> %s" % (idx, proxy, pre))
+                  if winner.is_set() or pre != "403":
+                      return None
+              else:
+                  log("[%d] TRY %s DIRECT elapsed=%.0fs" % (idx, label, time.time() - t0))
+              base = tempfile.mkdtemp(prefix="pdl%d-" % idx)
+              prof = os.path.join(base, "prof")
+              dl = os.path.join(base, "dl")
+              os.makedirs(os.path.join(prof, "Default"), exist_ok=True)
+              os.makedirs(dl, exist_ok=True)
+              prefs = {"download": {"default_directory": dl, "prompt_for_download": False, "directory_upgrade": True},
+                       "safebrowsing": {"enabled": False, "enhanced": False},
+                       "profile": {"exit_type": "Normal", "exited_cleanly": True}}
+              open(os.path.join(prof, "Default", "Preferences"), "w", encoding="utf-8").write(json.dumps(prefs))
+              args = [CHROME, "--user-data-dir=" + prof]
+              if proxy is not None:
+                  args.append("--proxy-server=" + proxy)
+              args += ["--no-first-run", "--no-default-browser-check", "--window-size=1366,768", "--lang=en-US",
+                       "--safebrowsing-disable-download-protection", "--safebrowsing-disable-auto-update",
+                       "--disable-features=SafeBrowsing,InsecureDownloadWarnings,DownloadBubble", START_URL]
+              p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+              log("[%d] chrome pid=%d label=%s" % (idx, p.pid, label))
+              apk = None
+              started = False
+              last_size = -1
+              last_grow = 0.0
+              last_log = -999
+              ts = time.time()
+              try:
+                  while True:
+                      time.sleep(4)
+                      now = time.time()
+                      el = now - ts
+                      if winner.is_set():
+                          log("[%d] other attempt won, abort" % idx)
+                          break
+                      if now > deadline:
+                          log("[%d] global budget exhausted" % idx)
+                          break
+                      files = []
+                      for f in os.listdir(dl):
+                          try:
+                              files.append((f, os.path.getsize(os.path.join(dl, f))))
+                          except OSError:
+                              pass
+                      apks = [(f, s) for f, s in files if f.endswith(".apk")]
+                      crds = [(f, s) for f, s in files if f.endswith(".crdownload")]
+                      total = sum(s for _, s in apks + crds)
+                      if files and not started:
+                          started = True
+                          last_size = total
+                          last_grow = now
+                          log("[%d] %s DL_START t=%.0f files=%s" % (idx, label, el, files[:2]))
+                      if started:
+                          if total != last_size:
+                              last_size = total
+                              last_grow = now
+                          if el - last_log >= 20:
+                              last_log = el
+                              log("[%d] %s DL t=%.0f size=%d" % (idx, label, el, total))
+                          if apks and not crds:
+                              if apks[0][1] >= MIN_APK:
+                                  apk = os.path.join(dl, apks[0][0])
+                              log("[%d] %s DL_END t=%.0f files=%s" % (idx, label, el, apks[:1]))
+                              break
+                          if now - last_grow > STALL_LIMIT:
+                              log("[%d] %s STALLED at %d bytes, abort attempt" % (idx, label, total))
+                              break
+                      else:
+                          if el > NO_START_LIMIT:
+                              log("[%d] %s NO_START within %.0fs (CF/timeout), abort attempt" % (idx, label, NO_START_LIMIT))
+                              break
+                      if el > ATTEMPT_CAP:
+                          log("[%d] %s attempt cap %.0fs reached" % (idx, label, ATTEMPT_CAP))
+                          break
+              finally:
+                  kill_tree(p.pid)
+                  if not apk:
+                      shutil.rmtree(base, ignore_errors=True)
+              if not apk:
+                  return None
+              size = os.path.getsize(apk)
+              with open(apk, "rb") as f:
+                  head = f.read(2)
+              log("[%d] %s download file=%s bytes=%d head=%r" % (idx, label, os.path.basename(apk), size, head))
+              if size < MIN_APK or head != b"PK":
+                  log("[%d] %s FAILED: bad apk" % (idx, label))
+                  shutil.rmtree(base, ignore_errors=True)
+                  return None
+              with win_lock:
+                  if winner.is_set():
+                      shutil.rmtree(base, ignore_errors=True)
+                      return None
+                  winner.set()
+              log("[%d] %s SUCCESS proxy=%s bytes=%d total=%.0fs" % (idx, label, proxy if proxy is not None else "DIRECT", size, time.time() - t0))
+              return apk
+
+          t0 = time.time()
+          deadline = t0 + GLOBAL_BUDGET
+          winner = threading.Event()
+          win_lock = threading.Lock()
+          result = {"apk": None}
+
+          if direct_first:
+              apk = attempt(None, "direct", 0, deadline, winner, win_lock, t0)
+              if apk:
+                  result["apk"] = apk
+
+          if result["apk"] is None and time.time() < deadline - 30 and proxies:
+              q = queue.Queue()
+              for proxy in proxies:
+                  q.put(proxy)
+
+              def worker(idx):
+                  while not winner.is_set() and time.time() < deadline:
+                      try:
+                          proxy = q.get_nowait()
+                      except queue.Empty:
+                          return
+                      apk = attempt(proxy, "proxy", idx, deadline, winner, win_lock, t0)
+                      if apk:
+                          with win_lock:
+                              if result["apk"] is None:
+                                  result["apk"] = apk
+                          return
+
+              threads = [threading.Thread(target=worker, args=(i + 1,), daemon=True)
+                         for i in range(min(n_parallel, len(proxies)))]
+              for th in threads:
+                  th.start()
+              for th in threads:
+                  th.join(timeout=max(1, deadline + 30 - time.time()))
+
+          apk = result["apk"]
+          if not apk:
+              log("FAILED: all attempts exhausted")
+              sys.exit(1)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write("APK_PATH=%s\n" % apk)
+          log("APK_PATH=" + apk)
+          PY
+
+      - name: Extract licence block 0x544e3713
+        shell: bash
+        run: |
+          set -e
+          python3 - "$APK_PATH" "out/license.bin" <<'PY'
+          import sys, struct, hashlib
+          apk, out = sys.argv[1], sys.argv[2]
+          with open(apk, 'rb') as f:
+              assert f.read(2) == b'PK', 'not a zip/apk'
+              f.seek(0, 2); size = f.tell()
+              f.seek(max(0, size - 65536)); tail = f.read()
+              i = tail.rfind(b'PK\x05\x06')
+              assert i >= 0, 'EOCD not found'
+              cd_off = struct.unpack('<I', tail[i+16:i+20])[0]
+              if cd_off == 0xFFFFFFFF:
+                  j = tail.rfind(b'PK\x06\x06')
+                  assert j >= 0, 'zip64 EOCD not found'
+                  cd_off = struct.unpack('<Q', tail[j+48:j+56])[0]
+              f.seek(cd_off - 24); tr = f.read(24)
+              sb_size = struct.unpack('<Q', tr[:8])[0]
+              assert tr[8:24] == b'APK Sig Block 42', 'no APK Sig Block 42'
+              off, end = cd_off - (sb_size + 8) + 8, cd_off - 24
+              blob = None
+              while off < end:
+                  f.seek(off); hdr = f.read(12)
+                  plen = struct.unpack('<Q', hdr[:8])[0]
+                  pid = struct.unpack('<I', hdr[8:12])[0]
+                  if pid == 0x544e3713:
+                      f.seek(off + 12); blob = f.read(plen - 4)
+                      break
+                  off += 8 + plen
+              assert blob and len(blob) >= 58, 'licence pair not found'
+              l1 = struct.unpack('<H', blob[56:58])[0]
+              l2 = struct.unpack('<H', blob[58+l1:60+l1])[0]
+              assert len(blob) == 60 + l1 + l2, f'bad layout {len(blob)} != 60+{l1}+{l2}'
+              assert len(blob) <= 8192
+              open(out, 'wb').write(blob)
+              print('licence', len(blob), 'len1', l1, 'len2', l2, 'sha256', hashlib.sha256(blob).hexdigest())
+          PY
+          ls -l out/
+
+      - name: Encrypt licence block (RSA-OAEP + AES-256-CBC)
+        shell: bash
+        run: |
+          set -e
+          python3 -m pip install --quiet --disable-pip-version-check cryptography
+          python3 - <<'PY'
+          import os, urllib.request
+          from cryptography.hazmat.primitives import serialization, hashes, padding
+          from cryptography.hazmat.primitives.asymmetric import padding as apadding
+          from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+          pub = urllib.request.urlopen("https://raw.githubusercontent.com/Patrick-9936/ci-tools/master/license-pool.pub.pem", timeout=30).read()
+          key = os.urandom(32); iv = os.urandom(16)
+          blob = open("out/license.bin", "rb").read()
+          padder = padding.PKCS7(128).padder()
+          cbc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+          ct = cbc.update(padder.update(blob) + padder.finalize()) + cbc.finalize()
+          pkey = serialization.load_pem_public_key(pub)
+          kem = pkey.encrypt(iv + key, apadding.OAEP(mgf=apadding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+          open("out/license.enc", "wb").write(kem + ct)
+          for f in ("out/license.bin",):
+              os.remove(f)
+          print("enc", os.path.getsize("out/license.enc"))
+          PY
+          ls -l out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enc-${{ matrix.run }}
+          path: out/license.enc
+          retention-days: 1
+          if-no-files-found: error
